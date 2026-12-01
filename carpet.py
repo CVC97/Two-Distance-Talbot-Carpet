@@ -1,52 +1,163 @@
+"""
+Talbot-carpet simulation of a periodic lattice in cone-beam geometry (backend).
+
+Geometry (all distances measured from the X-ray source):
+
+	source (0) ---- lattice (zlat) ---- object (zobj) ---- detector (zdet)
+
+Fresnel scaling theorem: propagating the lattice to a plane at distance z is
+equivalent to a parallel-beam propagation over
+
+	z_eff = zlat * (z - zlat) / z
+
+with all transverse lengths divided by the magnification M = z / zlat.
+
+Because the lattice is periodic, a single unit cell is propagated with periodic
+FFTs (HoToPy FresnelTFPropagator). For a periodic object this is exact, so
+there is no edge artefact and no padding. The 2D mesh is moreover an exact
+sum of separable terms, so only 1D propagations are needed (see
+_cell_factors). The resulting intensity is then sampled onto the pixel grid of
+the requested plane.
+"""
+
+import logging
+
 import numpy as np
-import matplotlib.pyplot as plt
 from scipy import constants
-import torch
 
-from hotopy.holo import FresnelTFPropagator, Tikhonov, Constraints
-from hotopy.image import get_lattice, remove_outliers
-from hotopy.utils import fftfreqn
+try:
+	import torch
+	from hotopy.holo import FresnelTFPropagator
+	# periodic unit-cell propagation is exact; silence the (non-periodic) sampling warning
+	logging.getLogger("hotopy").setLevel(logging.ERROR)
+	HAVE_HOTOPY = True
+except ImportError:			# e.g. in a browser (Pyodide) build: numpy fallback below
+	HAVE_HOTOPY = False
 
-from xraylib import Refractive_Index 
+try:
+	from xraylib import Refractive_Index
+except ImportError:
+	Refractive_Index = None
 
 
+FWHM_TO_SIGMA = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+
+
+if HAVE_HOTOPY:
+	class DeviceFresnelTFPropagator(FresnelTFPropagator):
+		"""
+		HoToPy's FresnelTFPropagator with the identical chirp kernel
+		exp(-i pi xi^2 / F) built directly on the device. HoToPy builds it with
+		NumPy on the CPU, which dominates the run time for many distances.
+		"""
+		def _init_kernel(self):
+			ndim = len(self._pad_shape)
+			F = torch.as_tensor(np.array(self._fresnel_numbers), dtype = torch.float64, device = self.device)
+			chirp = 0
+			for i, s in enumerate(self._pad_shape):
+				shape = [1] * ndim
+				shape[i] = s
+				xi = torch.fft.fftfreq(s, dtype = torch.float64, device = self.device).reshape(shape)
+				chirp = chirp + np.pi * xi[None]**2 / F[:, i].reshape(-1, *[1] * ndim)
+			self.kernel = torch.exp(-1j * chirp)
 
 
 class TwoDistanceCarpet:
-	def __init__(self, energy = 10, pixel_size = 3.76e-6, z_det = 5.2):
+	PLANES = ("object", "detector")
+
+	def __init__(self, energy = 10, pixel_size = 3.76e-6, z_det = 5.2, binning = 1,
+				 z_lat = None, z_obj = None,
+				 period = 10e-6, duty_cycle = 1.0 / 3, thickness = 8.5e-6,
+				 material = "Si", density = 2.33,
+				 source_size = 0.0, n_cell = "auto", device = None):
 		# xray parameters
-		self.eph = energy
-		self.lam = constants.h*constants.c / (energy*1000*constants.electron_volt)
-		self.k = 2 * np.pi / self.lam
+		self.eph = energy								# photon energy [keV]
 
 		# setup parameters
-		self.pxy = pixel_size
+		self.pixel_size = pixel_size					# physical detector pixel [m]
+		self.binning = binning
 		self.zdet = z_det
-		self.zlat = 1 / 3 * self.zdet
-		self.zobj = 2 / 3 * self.zdet
+		self.zlat = z_det / 3 if z_lat is None else z_lat
+		self.zobj = 2 * z_det / 3 if z_obj is None else z_obj
+		self.source_size = source_size					# source FWHM [m], 0 = point source
 
 		# lattice parameters
-		self.d = 8.5e-6							# thickness: 8.5 microns
-		self.duty_cycle = 1.0 / 3				# duty cycle: 1/3
-		self.g = 10e-6							# lattice constant: 10 microns
-		self.b = self.duty_cycle * self.g		# line width
+		self.g = period									# lattice constant [m]
+		self.duty_cycle = duty_cycle					# line width / period
+		self.d = thickness								# thickness [m]
+		self.material = material
+		self.density = density							# [g/cm^3]
+		self.refractive_index_override = None			# (delta, beta) instead of xraylib
 
-		material = "Si"							# material: silicon
-		material_density = 2.33     			# silicon
-		nc = Refractive_Index(material, self.eph, material_density)#21.5)         
-		self.beta = nc.imag
-		self.delta = 1 - nc.real
+		# numerics / resolution
+		self.pixel_blur_at_object = True				# object plane resolved by back-projected pixel
+		self.n_cell = n_cell							# samples per period: int or "auto"
+		self.n_cell_min = 2048							# floor: visibility error <~ 0.002 (see design_notes)
+		self.n_cell_max = 16384							# cheap: only 1D propagations (separable mesh)
+		self.oversampling = 2							# samples per resolution element ("auto")
+		self.zstep_carpet = 1e-4						# default carpet step [m]
+		if device is None:
+			device = "cuda" if HAVE_HOTOPY and torch.cuda.is_available() else "cpu"
+		self.device = device
 
+		self._n_cache = None
+
+
+	# ------------------------------------------------------------------ derived quantities
+	@property
+	def lam(self):
+		return constants.h * constants.c / (self.eph * 1000 * constants.electron_volt)
+
+	@property
+	def k(self):
+		return 2 * np.pi / self.lam
+
+	@property
+	def pxy(self):
+		"""Effective (binned) detector pixel size."""
+		return self.pixel_size * self.binning
+
+	@property
+	def b(self):
+		"""Line width."""
+		return self.duty_cycle * self.g
+
+	@property
+	def z_talbot(self):
+		"""Talbot distance 2 g^2 / lambda (parallel-beam / effective)."""
+		return 2 * self.g**2 / self.lam
+
+	def _refractive_index(self):
+		if self.refractive_index_override is not None:
+			return self.refractive_index_override
+		key = (self.material, self.density, self.eph)
+		if self._n_cache is None or self._n_cache[0] != key:
+			if Refractive_Index is None:
+				raise RuntimeError("xraylib not available: set refractive_index_override = (delta, beta)")
+			nc = Refractive_Index(self.material, self.eph, self.density)
+			self._n_cache = (key, (1 - nc.real, nc.imag))
+		return self._n_cache[1]
+
+	@property
+	def delta(self):
+		return self._refractive_index()[0]
+
+	@property
+	def beta(self):
+		return self._refractive_index()[1]
 
 
 	# prints absorption and phase shift of the lattice as sanity check
+	def lattice_properties(self):
+		return dict(
+			absorption = 1 - np.exp(-2 * self.beta * self.k * self.d),	# intensity
+			phase_shift = self.delta * self.k * self.d,
+		)
+
 	def lattice_induces(self):
-		absorption = 1-np.exp(-2*self.beta*self.k*self.d)       # added a factor 2 here
-		phase_shift = self.delta*self.k*self.d
-
-		print(f"absorption: {round(absorption*100, 2)}%")
-		print(f"phase shift: {round(phase_shift/np.pi, 4)} x pi")
-
+		p = self.lattice_properties()
+		print(f"absorption: {round(p['absorption'] * 100, 2)}%")
+		print(f"phase shift: {round(p['phase_shift'] / np.pi, 4)} x pi")
 
 
 	# (re) setting the positions
@@ -59,62 +170,281 @@ class TwoDistanceCarpet:
 	def set_detector(self, z_detector):
 		self.zdet = z_detector
 
+	def set_binning(self, bin_size):
+		self.binning = bin_size
 
 
-	# returning the (magnified) lattice
-	def get_lattice_at_object(self, nx = 1024, print_visibility = True):
-		# effective geometry
-		M = self.zobj / self.zlat										# magnification lattice-object
-		M_object = self.zdet / self.zobj                                # magnification object-detector
-		pxy_eff_object = self.pxy / M_object					        # effective pixel size at object plane
-		pxy_eff = pxy_eff_object / M                                    # effective pixel size
-		F_eff = 1/M * pxy_eff_object**2 / self.lam / (self.zobj-self.zlat)	# effective fresnel number
-		FOV = pxy_eff * nx										        # field of view
-		# grid
-		x = np.linspace(-0.5, 0.5, nx) * FOV
-		xy = np.meshgrid(x, x, indexing = "ij")
-		# lattice
-		lattice = get_lattice(xy, self.g, self.b)
-		# object transmission function
-		grid_array = np.abs(lattice-1)
-		o_lattice = np.exp((1j*self.delta+self.beta)*(-grid_array)*self.d*self.k)
-		# propagation
-		U_01_prop = FresnelTFPropagator(grid_array.shape, F_eff, npad = 1, device = 'cuda')
-		U1 = U_01_prop(o_lattice)
-		lattice_at_object = np.abs(U1)**2
-		# print visibility
-		if print_visibility:
-			# V_window = (nx * self.g / M)
-			V_min = np.min(lattice_at_object)
-			V_max = np.max(lattice_at_object)
-			V = (V_max - V_min) / (V_max + V_min)
-			print(f"visibility: {V*100}%")
-		return lattice_at_object
+	# ------------------------------------------------------------------ geometry
+	def _plane_distance(self, plane):
+		if plane not in self.PLANES:
+			raise ValueError(f"plane must be one of {self.PLANES}, got {plane!r}")
+		return self.zobj if plane == "object" else self.zdet
+
+	def geometry(self, plane, zlat = None):
+		"""
+		Effective geometry lattice -> plane.
+
+		The pixel grid at the object plane is the detector pixel projected back
+		onto the object plane, so both planes share the same grid in lattice
+		coordinates (p_lat).
+		"""
+		zlat = self.zlat if zlat is None else zlat
+		z = self._plane_distance(plane)
+		M = z / zlat											# magnification lattice -> plane
+		p_plane = self.pxy * z / self.zdet						# (binned) pixel size at the plane
+		p_det_plane = self.pixel_size * z / self.zdet			# physical detector pixel at the plane
+		p_lat = p_plane / M										# pixel size at the lattice plane
+		z_eff = zlat * (z - zlat) / z							# effective propagation distance
+		F_eff = p_lat**2 / (self.lam * z_eff) if z_eff > 0 else np.inf
+		return dict(
+			plane = plane, z = z, zlat = zlat, M = M,
+			p_plane = p_plane, p_det_plane = p_det_plane, p_lat = p_lat,
+			z_eff = z_eff, z_eff_talbot = z_eff / self.z_talbot, F_eff = F_eff,
+			period_plane = self.g * M,							# fringe period at the plane [m]
+			period_px = self.g / p_lat,							# fringe period in (binned) pixels
+			period_det_px = self.g * M / p_det_plane,			# fringe period in physical detector pixels
+			valid = 0 < zlat < z,
+		)
 
 
-	def get_lattice_at_detector(self, nx = 1024, print_visibility = True):
-		# effective geometry
-		M = self.zdet / self.zlat										# magnification
-		pxy_eff = self.pxy / M									        # effective pixel size
-		F_eff = 1/M * self.pxy**2 / self.lam / (self.zdet-self.zlat)	# effective fresnel number
-		FOV = pxy_eff * nx										        # field of view
-		# grid
-		x = np.linspace(-0.5, 0.5, nx) * FOV
-		xy = np.meshgrid(x, x, indexing = "ij")
-		# lattice
-		lattice = get_lattice(xy, self.g, self.b)
-		# object transmission function
-		grid_array = np.abs(lattice-1)
-		o_lattice = np.exp((1j*self.delta+self.beta)*(-grid_array)*self.d*self.k)
-		# propagation
-		U_01_prop = FresnelTFPropagator(grid_array.shape, F_eff, npad = 1, device = 'cuda')
-		U1 = U_01_prop(o_lattice)
-		lattice_at_detector = np.abs(U1)**2
-		# print visibility
-		if print_visibility:
-			# V_window = (nx * self.g / M)
-			V_min = np.min(lattice_at_detector)
-			V_max = np.max(lattice_at_detector)
-			V = (V_max - V_min) / (V_max + V_min)
-			print(f"visibility: {V*100}%")
-		return lattice_at_detector
+	# ------------------------------------------------------------------ resolution / sampling
+	def _blur_widths(self, plane, zlats):
+		"""
+		Resolution limits in lattice coordinates for each lattice position:
+		pixel width (box) and source-blur FWHM (Gaussian).
+
+		The ideal sharp-edged lattice produces arbitrarily fine Fresnel fringes, so
+		without a resolution limit the (min/max) visibility is not well defined.
+		At the detector the limit is the pixel; at the object plane, the detector
+		pixel back-projected onto the object (pixel_blur_at_object = True), i.e.
+		"the object plane as resolved by the detector".
+		"""
+		z = self._plane_distance(plane)
+		zlats = np.asarray(zlats, dtype = float)
+		use_pixel = plane == "detector" or self.pixel_blur_at_object
+		# physical (unbinned) pixel: binning only reduces the number of simulated pixels
+		w_pixel = self.pixel_size * zlats / self.zdet if use_pixel else np.zeros_like(zlats)
+		fwhm_source = self.source_size * np.clip(z - zlats, 0, None) / z
+		return w_pixel, fwhm_source
+
+	def required_cell_sampling(self, plane, zlats = None):
+		"""
+		Samples per lattice period the resolution asks for: at least 2 per
+		resolution element (so the box filter's first zero is inside the band),
+		power of two, at least n_cell_min, not capped.
+
+		The floor n_cell_min matters even for strongly blurred intensities: the
+		field still contains the sharp lattice edges, and squaring an
+		under-sampled field folds high frequencies back (error ~ 1/n).
+		"""
+		zlats = np.atleast_1d(self.zlat if zlats is None else zlats)
+		zlats = zlats[zlats > 0]
+		if zlats.size == 0:
+			return self.n_cell_min
+		w_pixel, fwhm_source = self._blur_widths(plane, zlats)
+		res = np.maximum(w_pixel, fwhm_source)					# resolution element per position
+		if not np.any(res > 0):
+			return self.n_cell_max
+		n = 2 ** int(np.ceil(np.log2(self.oversampling * self.g / np.min(res[res > 0]))))
+		return int(max(n, self.n_cell_min))
+
+	def cell_sampling(self, plane, zlats = None):
+		"""
+		Samples per lattice period used: required_cell_sampling clipped to
+		n_cell_max. A fixed integer self.n_cell overrides this.
+		"""
+		if self.n_cell != "auto":
+			return int(self.n_cell)
+		return min(self.required_cell_sampling(plane, zlats), self.n_cell_max)
+
+
+	# ------------------------------------------------------------------ unit-cell physics
+	#
+	# Separable decomposition of the 2D mesh (exact):
+	#
+	#   m(x)            material coverage of a sample by a line along y, in [0, 1]
+	#   e               transmission of one line:  exp(-(i delta + beta) k d)
+	#   t(x, y)         area-averaged transmission of the mesh
+	#                   = 1 + (e - 1) [m(x) + m(y) - m(x) m(y)]        (crossings: thickness d, not 2d)
+	#                   = a(x) a(y) - c m(x) m(y),   a = 1 + (e - 1) m,   c = e (e - 1)
+	#
+	# The Fresnel propagator factorises in x and y, so with A = P[a], B = P[m] (1D):
+	#
+	#   u(x, y) = A(x) A(y) - c B(x) B(y)
+	#   I(x, y) = |A|²(x)|A|²(y) + |c|² |B|²(x)|B|²(y)
+	#             - 2 Re(c* A B*)(x) Re(A B*)(y) + 2 Im(c* A B*)(x) Im(A B*)(y)
+	#
+	# i.e. a sum of four products L_k(x) R_k(y). The pixel and source blur are
+	# separable too and act on each factor. Everything is therefore computed with
+	# 1D FFTs: O(n) memory per distance instead of O(n²).
+
+	def _line_coverage(self, n):
+		"""Material fraction of [0, b) for each of the n samples of one period."""
+		dx = self.g / n
+		return np.clip((self.b - np.arange(n) * dx) / dx, 0, 1)
+
+	def _cell_factors(self, plane, zlats, n):
+		"""
+		Separable factors of the (blurred) intensity of one lattice period as seen at
+		`plane`:  I(x, y) = sum_k L[:, k](x) * R[:, k](y).
+
+		Returns L, R of shape (nz, 4, n) and the valid mask (nz,). Rows for invalid
+		positions (zlat <= 0 or zlat >= plane distance) are NaN.
+		"""
+		zlats = np.atleast_1d(np.asarray(zlats, dtype = float))
+		z = self._plane_distance(plane)
+		L = np.full((len(zlats), 4, n), np.nan)
+		R = np.full((len(zlats), 4, n), np.nan)
+		valid = (zlats > 0) & (zlats < z)
+		if not valid.any():
+			return L, R, valid
+		zl = zlats[valid]
+		z_eff = np.maximum(zl * (z - zl) / z, 1e-12)
+		F = (self.g / n)**2 / (self.lam * z_eff)
+		w_pixel, fwhm_source = self._blur_widths(plane, zl)
+
+		# filter in lattice coordinates: box (pixel) x Gaussian (source), per distance
+		f = np.fft.fftfreq(n, d = self.g / n)
+		H = np.sinc(f[None] * w_pixel[:, None]) * np.exp(-2 * (np.pi * fwhm_source[:, None] * FWHM_TO_SIGMA * f[None])**2)
+
+		e = complex(np.exp(-(1j * self.delta + self.beta) * self.k * self.d))
+		c = e * (e - 1)
+		m = self._line_coverage(n)
+		a = 1 + (e - 1) * m
+
+		if HAVE_HOTOPY:
+			dev = self.device
+			prop = DeviceFresnelTFPropagator((n,), F, device = dev, dtype = torch.float64)
+			A = prop(torch.as_tensor(a, device = dev))
+			B = prop(torch.as_tensor(m.astype(complex), device = dev))
+			fft, ifft, stack = torch.fft.fft, torch.fft.ifft, torch.stack
+			H = torch.as_tensor(H, device = dev)
+			conj = torch.conj
+		else:
+			xi = np.fft.fftfreq(n)
+			kernel = np.exp(-1j * np.pi * xi[None]**2 / F[:, None])
+			A = np.fft.ifft(np.fft.fft(a)[None] * kernel)
+			B = np.fft.ifft(np.fft.fft(m)[None] * kernel)
+			fft, ifft, stack, conj = np.fft.fft, np.fft.ifft, np.stack, np.conj
+
+		AB = A * conj(B)
+		cAB = c.conjugate() * AB
+		absA2 = A.real**2 + A.imag**2
+		absB2 = B.real**2 + B.imag**2
+		Lk = stack([absA2, abs(c)**2 * absB2, -2 * cAB.real, 2 * cAB.imag], 1)
+		Rk = stack([absA2, absB2, AB.real, AB.imag], 1)
+		Lk = ifft(fft(Lk) * H[:, None, :]).real
+		Rk = ifft(fft(Rk) * H[:, None, :]).real
+		if HAVE_HOTOPY:
+			Lk, Rk = Lk.cpu().numpy(), Rk.cpu().numpy()
+		L[valid], R[valid] = Lk, Rk
+		return L, R, valid
+
+	def _cut(self, L, R, n):
+		"""1D profiles along x through the middle of a gap, y = (b + g) / 2: (nz, n)."""
+		r = self._sample_periodic(R, np.array([(self.b + self.g) / 2]), n)[..., 0]	# (nz, 4)
+		return np.einsum("zkn,zk->zn", L, r)
+
+	def _sample_periodic(self, F, u, n):
+		"""Linear periodic interpolation of cell functions F (..., n) at lattice coordinates u."""
+		j = np.asarray(u) / (self.g / n) - 0.5
+		j0 = np.floor(j).astype(int)
+		w = j - j0
+		return (1 - w) * F[..., j0 % n] + w * F[..., (j0 + 1) % n]
+
+	@staticmethod
+	def _visibility_from_profile(P):
+		I_max = np.max(P, axis = -1)
+		I_min = np.min(P, axis = -1)
+		return (I_max - I_min) / (I_max + I_min)
+
+	def _cell_axis(self, n):
+		return (np.arange(n) + 0.5) * self.g / n
+
+
+	# ------------------------------------------------------------------ public API
+	def profile(self, plane, zlat = None):
+		"""One period of the intensity profile through a gap: (lattice coordinate u, intensity)."""
+		zlat = self.zlat if zlat is None else zlat
+		n = self.cell_sampling(plane, zlat)
+		L, R, _ = self._cell_factors(plane, zlat, n)
+		return self._cell_axis(n), self._cut(L, R, n)[0]
+
+	def visibility(self, plane, zlat = None):
+		"""
+		Visibility (I_max - I_min) / (I_max + I_min) over one period of the
+		profile through a gap (exact periodic profile, no edge effects),
+		at the resolution described in _blur_widths.
+		"""
+		return float(self._visibility_from_profile(self.profile(plane, zlat)[1]))
+
+	def get_lattice_at(self, plane, nx = 1024, zlat = None, downsample = 1):
+		"""
+		Intensity (nx x nx) on the pixel grid of `plane` (object: back-projected
+		detector pixels), indexed (x, y).
+
+		downsample > 1 returns the image block-averaged by that factor. Because the
+		intensity is a sum of separable products, this is exact and never builds the
+		full nx x nx array (useful for display of large nx).
+		"""
+		geo = self.geometry(plane, zlat)
+		ns = nx // downsample
+		if not geo["valid"]:
+			return np.full((ns, ns), np.nan)
+		n = self.cell_sampling(plane, geo["zlat"])
+		L, R, _ = self._cell_factors(plane, geo["zlat"], n)
+		x = (np.arange(nx) - nx // 2) * geo["p_lat"]			# pixel centres in lattice coordinates
+		Lx = self._sample_periodic(L[0], x, n)					# (4, nx)
+		Ry = self._sample_periodic(R[0], x, n)
+		if downsample > 1:
+			Lx = Lx[:, :ns * downsample].reshape(4, ns, downsample).mean(-1)
+			Ry = Ry[:, :ns * downsample].reshape(4, ns, downsample).mean(-1)
+		return np.einsum("ki,kj->ij", Lx, Ry)
+
+	def get_lattice_at_object(self, nx = 1024):
+		return self.get_lattice_at("object", nx)
+
+	def get_lattice_at_detector(self, nx = 1024):
+		return self.get_lattice_at("detector", nx)
+
+	def get_carpet(self, interval, plane, nx = 1024, n_steps = None):
+		"""
+		Talbot carpet: the lattice is scanned over `interval` = (zlat_min, zlat_max)
+		while `plane` (object or detector) stays fixed.
+
+		Returns
+		-------
+		zlats : (n_steps,) lattice positions
+		x : (nx,) pixel positions at the plane [m]
+		carpet : (n_steps, nx) intensity profile through a gap on the pixel grid
+		visibility : (n_steps,)
+		Positions with zlat >= plane distance are NaN.
+		"""
+		zlat_min, zlat_max = interval
+		if n_steps is None:
+			n_steps = max(int(round((zlat_max - zlat_min) / self.zstep_carpet)), 2)
+		zlats = np.linspace(zlat_min, zlat_max, n_steps)
+		z = self._plane_distance(plane)
+		p_plane = self.pxy * z / self.zdet
+		x = (np.arange(nx) - nx // 2) * p_plane
+
+		n = self.cell_sampling(plane, zlats[(zlats > 0) & (zlats < z)])
+		u_cell = self._cell_axis(n)
+		carpet = np.full((n_steps, nx), np.nan)
+		visibility = np.full(n_steps, np.nan)
+		chunk = max(1, int(4e6 // n))							# ~ a few hundred MB per chunk
+		for s in range(0, n_steps, chunk):
+			zl = zlats[s:s + chunk]
+			L, R, _ = self._cell_factors(plane, zl, n)
+			P = self._cut(L, R, n)
+			visibility[s:s + chunk] = self._visibility_from_profile(P)
+			for i, (zl_i, P_i) in enumerate(zip(zl, P)):
+				if np.isfinite(P_i[0]):
+					carpet[s + i] = np.interp(x * zl_i / z, u_cell, P_i, period = self.g)
+		return zlats, x, carpet, visibility
+
+	def get_carpet_at_object(self, interval, nx = 1024):
+		return self.get_carpet(interval, "object", nx)[2]
+
+	def get_carpet_at_detector(self, interval, nx = 1024):
+		return self.get_carpet(interval, "detector", nx)[2]
