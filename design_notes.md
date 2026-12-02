@@ -37,25 +37,39 @@ padding, and the cost no longer depends on `nx`.
 - The propagator is HoToPy's `FresnelTFPropagator`. Its kernel convention `exp(−iπλz f²)` was checked
   numerically against the analytic transfer function.
 
-### The mesh is separable: only 1D propagations
+### The lattice is separable: only 1D propagations
 
-With `m(x)` the coverage of a sample by a line, `e = exp(−(iδ + β) k d)` the transmission of one line
-and `a = 1 + (e − 1) m`, the mesh transmission is exactly
+Two lattice types are supported, both with stripes of width `b = duty · g` along x and y:
+
+- **Mesh** (default): the stripes are material, the squares between them are holes.
+- **Inverse** (`inverse = True`): the stripes are cut out of a plate, so material squares remain.
+  The material squares are not connected to each other, so this is e.g. trenches etched into a
+  layer. Any substrate under the trenches is not modelled; it would only scale I by a constant.
+
+With `m(x)` the coverage of a sample by a stripe, `s(x) = 1 − m(x)` the coverage by the space between
+stripes, and
+`e = exp(−(iδ + β) k d)` the plate transmission, the stripe grid (`t_str`) and the squares (`t_sq`) are
+each covered at most once, so exactly
 
 ```
-t(x, y) = 1 + (e − 1) [m(x) + m(y) − m(x) m(y)] = a(x) a(y) − e(e − 1) m(x) m(y)
+t(x, y) = t_str + (t_sq − t_str) s(x) s(y)
+mesh:    t_str = e, t_sq = 1          inverse: t_str = 1, t_sq = e
 ```
 
-The Fresnel transfer function factorises in x and y as well, so with `A = P[a]` and `B = P[m]` (1D
-propagations):
+The Fresnel transfer function factorises in x and y as well and leaves constants unchanged. So with
+`S = P[s]` (one 1D propagation) and `c = t_sq − t_str`:
 
 ```
-u(x, y) = A(x) A(y) − c B(x) B(y),        c = e(e − 1)
+u(x, y) = t_str + c S(x) S(y)
 I(x, y) = Σ_k L_k(x) R_k(y)               (four separable terms, see _cell_factors)
 ```
 
-The pixel and source filters are separable too and act on each factor. A distance therefore costs two
-1D FFTs of length `n` instead of a 2D FFT of `n²`. It also needs O(n) instead of O(n²) memory: a 2D
+Swapping the mesh for its inverse only swaps the two constants. (An earlier form,
+`a(x) a(y) − e(e − 1) m(x) m(y)` with `a = 1 + (e − 1) m`, needed two propagations. The current form
+agrees with it to 4·10⁻¹⁵ and with a brute-force 2D propagation of both lattice types to 3·10⁻¹³.)
+
+The pixel and source filters are separable too and act on each factor. A distance therefore costs one
+1D propagation of length `n` instead of a 2D FFT of `n²`. It also needs O(n) instead of O(n²) memory: a 2D
 cell with 4096² samples had run out of GPU memory, while 1D handles 32768 with ease. Images on the
 pixel grid are outer products of the sampled factors, and block-averaging them for display is exact
 without building the full image. Check against the previous 2D implementation (same transmission):
@@ -127,6 +141,19 @@ switch to the unbinned pixel changes the resolution model, not the propagation.)
 
 The separable implementation reproduces this 2D code to 3·10⁻¹⁴ (see above), so the check carries over.
 
+**Sign convention.** With n = 1 − δ + iβ (δ, β > 0 from xraylib), a line transmits
+`exp(−(iδ + β) k d)`, i.e. the phase is retarded by `−kδd`. This matches HoToPy's kernel
+`exp(−iπλz f²)`, which belongs to the `exp(+ikz)` wave convention. Checked against the transport-of-
+intensity equation `I − 1 ≈ −(z/k) ∇²φ` for a weak phase grating (0.05 rad, z = 5 mm):
+
+| propagation | correlation with the TIE prediction |
+|---|---|
+| HoToPy kernel | +0.995 |
+| deliberately flipped kernel | −0.995 |
+| `TwoDistanceCarpet` (cut through a 2D mesh, so not purely 1D) | +0.86 |
+
+Physically this means a bright fringe on the vacuum side of an edge and a dark one inside the material.
+
 ## 2. Performance
 
 - **HoToPy builds its kernel with NumPy on the CPU.** For a carpet (hundreds of distances × 1024², in
@@ -189,6 +216,10 @@ reloads the page with `?theme=…`.
   visibility plot carries a transparent copy of the carpet's colour bar so both frames have the same width.
 - The visibility y-axis zooms to the data (rounded to 0.05) so small differences stay visible.
 - Carpet colour map: *inferno* (perceptually uniform). Images stay grey.
+- **Colour ranges** default to the 0.5–99.5 % percentiles of the data. A faint icon at the top right of
+  each plot (not in the sidebar, since it is a minor, per-plot setting) reveals min/max fields and an
+  "auto" checkbox. Typing a value switches to manual. Changes go straight to the colour mapper, without
+  recomputing.
 - Images are block-averaged to ≤ 512 px for display, to limit what is sent to the browser on each
   update. The block averages are computed exactly from the full `nx` grid.
 - **Transverse axes are in physical (unbinned) detector pixels**, 0 … `nx · binning`. Binning only
@@ -209,3 +240,85 @@ reloads the page with `?theme=…`.
   available there. The backend therefore has a NumPy fallback for propagation and accepts
   `refractive_index_override = (delta, beta)` instead of xraylib. Since the separable formulation only needs 1D FFTs, NumPy
   alone is fast enough (a CPU carpet is roughly a second), so a static build looks practical.
+
+## 5. Future: lattices other than the square mesh
+
+Not implemented. This records the plan for when other lattices come up. Currently only a square mesh and its
+inverse (the same stripe along x and y, crossings of thickness `d`) are supported, and §1's fast path depends on
+that. The deciding question is less "square or not" than whether the transmission splits into
+x- and y-parts.
+
+### Class 1: crossed / line gratings, still separable (cheap, exact)
+
+On a rectangular cell, any transmission that depends only on "on an x-line", "on a y-line", both or
+neither is a function `f(m_x, m_y)` of two coverages. For binary values it is bilinear:
+
+```
+f = f00 + (f10 − f00) m_x + (f01 − f00) m_y + (f11 − f10 − f01 + f00) m_x m_y
+```
+
+So it is a sum of at most two products `X_r(x) · Y_r(y)`. With R such terms the intensity has R² separable
+terms (R = 2 → 4, the current case; constant factors need no propagation). This class covers:
+
+- a 1D line grating (R = 1)
+- a rectangular mesh with different period `g_x ≠ g_y`, line width or thickness per direction
+- crossings with a different thickness, e.g. two stacked crossed gratings (`t = t_x · t_y`, R = 1)
+- a checkerboard (XOR of the two masks)
+- lines with a stepped or graded cross-section (any 1D profile per direction)
+
+**Change needed:** generalise `_cell_factors` from the fixed square-mesh formula to a list of
+`(X_r, Y_r)` pairs with separate periods and samplings in x and y (Fresnel numbers per axis,
+`F_x = (g_x/n_x)² / (λ z_eff)`). Same cost as now.
+
+### Class 2: genuinely 2D cells (moderate cost, exact for periodic lattices)
+
+Hexagonal lattices, hole or dot arrays and other 2D shapes cannot be split. They need the full 2D
+unit-cell propagation, which is how the code worked before the separable rewrite. That version was
+never committed, but it is short to rebuild:
+
+- area-averaged complex transmission on an `n × n` (or `n_x × n_y`) cell
+- `DeviceFresnelTFPropagator(t.shape, F, ...)` with a 2D shape, batched over distances
+- `|u|²`, then the filter `H(f_x) · H(f_y)` applied with a 2D FFT
+- a cut via column interpolation, images via periodic bilinear interpolation
+  (`scipy.ndimage.map_coordinates(..., mode="grid-wrap")`)
+
+It costs O(n²) per position: comfortable up to ~2048 samples per period on an 8 GB GPU, and more with
+complex64 or chunking.
+
+- **Hexagonal:** use the rectangular repeating cell of aspect √3 : 1, with different sampling per axis
+  (HoToPy supports per-axis Fresnel numbers).
+- **Rotated meshes:** free-space propagation does not depend on rotation, so the field can still be
+  computed separably in the lattice's own frame and sampled on a rotated pixel grid. Only the square
+  pixel's box blur breaks the separability (approximate it, or fall back to 2D for the blur).
+- Under-resolution matters more here because n is limited. In practice a real source size usually
+  sets the resolution and keeps n moderate (see the convergence table in §1).
+
+### Class 3: non-periodic structures (out of scope)
+
+Finite lattices, defects or random masks need a padded full-field propagation. That is a different
+tool.
+
+### Proposed structure
+
+- A `Lattice` description: cell periods `(g_x, g_y)` and the transmission either as x/y parts
+  (class 1) or as a 2D map on the cell (class 2), optionally rotated.
+- The simulation chooses the 1D or 2D path automatically. Geometry, carpet, sampling onto the pixel
+  grid, the app's sliders and plots stay unchanged. They only need "blurred cell intensity at a
+  distance" plus point sampling.
+- In the UI, a "Lattice type" selector in *Lattice & beam*, with fields depending on the type.
+
+### Open decision: visibility for general lattices
+
+The current definition (min/max along a line through the middle of a gap) only makes sense for
+line-based meshes. The candidates are:
+
+- min/max over the whole 2D cell (general, but sensitive to single hot spots)
+- the contrast of the fundamental fringe period in x and y (Fourier-based; can exceed 1 for peaked
+  fringes)
+- min/max along a line the user chooses
+
+This changes every number the tool reports, so it should be decided before or together with class 2.
+
+**Input needed:** which lattices are realistically planned. If they are all crossed/line gratings,
+class 1 alone is enough. If hole arrays or hexagonal lattices are likely, add class 2 at the same
+time so the interface is designed once.

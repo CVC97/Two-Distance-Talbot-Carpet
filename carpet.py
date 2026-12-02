@@ -69,7 +69,7 @@ class TwoDistanceCarpet:
 				 z_lat = None, z_obj = None,
 				 period = 10e-6, duty_cycle = 1.0 / 3, thickness = 8.5e-6,
 				 material = "Si", density = 2.33,
-				 source_size = 0.0, n_cell = "auto", device = None):
+				 source_size = 0.0, inverse = False, n_cell = "auto", device = None):
 		# xray parameters
 		self.eph = energy								# photon energy [keV]
 
@@ -85,6 +85,8 @@ class TwoDistanceCarpet:
 		self.g = period									# lattice constant [m]
 		self.duty_cycle = duty_cycle					# line width / period
 		self.d = thickness								# thickness [m]
+		self.inverse = inverse							# False: mesh of lines (square holes)
+														# True: stripes cut out of a plate (material squares)
 		self.material = material
 		self.density = density							# [g/cm^3]
 		self.refractive_index_override = None			# (delta, beta) instead of xraylib
@@ -260,23 +262,32 @@ class TwoDistanceCarpet:
 
 	# ------------------------------------------------------------------ unit-cell physics
 	#
-	# Separable decomposition of the 2D mesh (exact):
+	# Separable decomposition of the 2D lattice (exact):
 	#
-	#   m(x)            material coverage of a sample by a line along y, in [0, 1]
-	#   e               transmission of one line:  exp(-(i delta + beta) k d)
-	#   t(x, y)         area-averaged transmission of the mesh
-	#                   = 1 + (e - 1) [m(x) + m(y) - m(x) m(y)]        (crossings: thickness d, not 2d)
-	#                   = a(x) a(y) - c m(x) m(y),   a = 1 + (e - 1) m,   c = e (e - 1)
+	#   m(x)            coverage of a sample by a stripe along y (width b), in [0, 1]
+	#   s(x) = 1 - m    coverage by the space between stripes
+	#   e               transmission of the plate:  exp(-(i delta + beta) k d)
+	#   t(x, y)         area-averaged transmission. The stripes in x and y form a
+	#                   grid, the rest are squares, both covered at most once:
+	#                   = t_str + (t_sq - t_str) s(x) s(y)
+	#                   mesh    (inverse = False): t_str = e, t_sq = 1  (square holes)
+	#                   inverse (inverse = True):  t_str = 1, t_sq = e  (stripes cut out)
 	#
-	# The Fresnel propagator factorises in x and y, so with A = P[a], B = P[m] (1D):
+	# Propagation is linear, constants stay constant, and the Fresnel propagator
+	# factorises in x and y, so with S = P[s] (one 1D propagation) and c = t_sq - t_str:
 	#
-	#   u(x, y) = A(x) A(y) - c B(x) B(y)
-	#   I(x, y) = |A|²(x)|A|²(y) + |c|² |B|²(x)|B|²(y)
-	#             - 2 Re(c* A B*)(x) Re(A B*)(y) + 2 Im(c* A B*)(x) Im(A B*)(y)
+	#   u(x, y) = t_str + c S(x) S(y)
+	#   I(x, y) = |t_str|² + |c|² |S|²(x) |S|²(y)
+	#             + 2 Re(w S)(x) Re(S)(y) - 2 Im(w S)(x) Im(S)(y),    w = conj(t_str) c
 	#
 	# i.e. a sum of four products L_k(x) R_k(y). The pixel and source blur are
 	# separable too and act on each factor. Everything is therefore computed with
 	# 1D FFTs: O(n) memory per distance instead of O(n²).
+
+	def _transmissions(self):
+		"""(t_str, t_sq): transmission of the stripe grid and of the squares."""
+		e = complex(np.exp(-(1j * self.delta + self.beta) * self.k * self.d))
+		return (1.0 + 0j, e) if self.inverse else (e, 1.0 + 0j)
 
 	def _line_coverage(self, n):
 		"""Material fraction of [0, b) for each of the n samples of one period."""
@@ -307,32 +318,29 @@ class TwoDistanceCarpet:
 		f = np.fft.fftfreq(n, d = self.g / n)
 		H = np.sinc(f[None] * w_pixel[:, None]) * np.exp(-2 * (np.pi * fwhm_source[:, None] * FWHM_TO_SIGMA * f[None])**2)
 
-		e = complex(np.exp(-(1j * self.delta + self.beta) * self.k * self.d))
-		c = e * (e - 1)
-		m = self._line_coverage(n)
-		a = 1 + (e - 1) * m
+		t_str, t_sq = self._transmissions()
+		c = t_sq - t_str
+		w = t_str.conjugate() * c
+		sq = 1 - self._line_coverage(n)
 
 		if HAVE_HOTOPY:
 			dev = self.device
 			prop = DeviceFresnelTFPropagator((n,), F, device = dev, dtype = torch.float64)
-			A = prop(torch.as_tensor(a, device = dev))
-			B = prop(torch.as_tensor(m.astype(complex), device = dev))
+			S = prop(torch.as_tensor(sq.astype(complex), device = dev))
 			fft, ifft, stack = torch.fft.fft, torch.fft.ifft, torch.stack
 			H = torch.as_tensor(H, device = dev)
-			conj = torch.conj
+			ones = torch.ones_like(S.real)
 		else:
 			xi = np.fft.fftfreq(n)
 			kernel = np.exp(-1j * np.pi * xi[None]**2 / F[:, None])
-			A = np.fft.ifft(np.fft.fft(a)[None] * kernel)
-			B = np.fft.ifft(np.fft.fft(m)[None] * kernel)
-			fft, ifft, stack, conj = np.fft.fft, np.fft.ifft, np.stack, np.conj
+			S = np.fft.ifft(np.fft.fft(sq)[None] * kernel)
+			fft, ifft, stack = np.fft.fft, np.fft.ifft, np.stack
+			ones = np.ones_like(S.real)
 
-		AB = A * conj(B)
-		cAB = c.conjugate() * AB
-		absA2 = A.real**2 + A.imag**2
-		absB2 = B.real**2 + B.imag**2
-		Lk = stack([absA2, abs(c)**2 * absB2, -2 * cAB.real, 2 * cAB.imag], 1)
-		Rk = stack([absA2, absB2, AB.real, AB.imag], 1)
+		absS2 = S.real**2 + S.imag**2
+		wS = w * S
+		Lk = stack([abs(t_str)**2 * ones, abs(c)**2 * absS2, 2 * wS.real, -2 * wS.imag], 1)
+		Rk = stack([ones, absS2, S.real, S.imag], 1)
 		Lk = ifft(fft(Lk) * H[:, None, :]).real
 		Rk = ifft(fft(Rk) * H[:, None, :]).real
 		if HAVE_HOTOPY:

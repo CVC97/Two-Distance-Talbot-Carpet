@@ -34,7 +34,9 @@ panel serve app.py --show          # or: python app.py
 - **At object / At detector**: which plane the carpet is computed for. The carpet scans the *lattice
   position* over the **carpet interval** while that plane stays fixed.
 - **Show visibility**: the visibility curve below the carpet, on the same axis.
-- **Lattice & beam**, **Detector & numerics**: hardware and numerical parameters.
+- **Lattice & beam**, **Detector & numerics**: hardware and numerical parameters. **Mesh / Inverse**
+  chooses the lattice type: a mesh of material stripes with square holes, or stripes cut out of a plate,
+  leaving material squares.
 - The sun/moon icon switches between light and dark mode. The inputs are stored in the URL, so a reload
   or a shared link restores the setup.
 
@@ -50,5 +52,5 @@ img = c.get_lattice_at_detector(2048)                 # intensity on the detecto
 zlats, x, carpet, vis = c.get_carpet([0.004, 0.029], "object", nx = 2048)
 ```
 
-All lengths are in metres and the energy is in keV. `c.geometry(plane)` returns magnification, effective
+`inverse = True` selects the inverse lattice. All lengths are in metres and the energy is in keV. `c.geometry(plane)` returns magnification, effective
 distance, Fresnel number, fringe period and related quantities.

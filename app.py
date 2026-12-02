@@ -61,6 +61,17 @@ SPIN_CSS = """
 .bk-input-group > .bk-spin-wrapper > .bk-spin-btn:hover:before { opacity: 1; }
 """
 
+# dropdown caret of selects: Bokeh draws it as a black SVG; use a theme-dependent colour instead
+SELECT_CSS = """
+select:not([multiple]).bk-input, select:not([size]).bk-input {
+	background-image: url('data:image/svg+xml;utf8,<svg version="1.1" viewBox="0 0 25 20" xmlns="http://www.w3.org/2000/svg"><path d="M 0,0 25,0 12.5,20 Z" fill="%(fill)s" /></svg>'); }
+"""
+
+# small inputs (colour range): tighter padding and font
+COMPACT_CSS = """
+.bk-input { padding: 2px 6px; font-size: 12px; height: 26px; }
+"""
+
 # collapsible sections: flat, divider line, no button look
 SECTION_CSS = """
 :host(.card) { box-shadow: none; outline: none; border-radius: 0;
@@ -115,6 +126,61 @@ def visibility_range(values, pad = 0.03, step = 0.05):
 	return lo, hi
 
 
+class ColorRange:
+	"""
+	Unobtrusive colour-range control for one plot: a faint icon that reveals
+	min / max fields and an 'auto' checkbox in the same row. Auto (default) uses
+	the percentile range of the current data; typing a value switches to manual.
+	Changes apply to the colour mapper directly, without recomputing.
+	"""
+
+	def __init__(self, mapper, width = None):
+		self.mapper = mapper
+		self.auto_range = (0.0, 1.0)
+		self._syncing = False
+		small = dict(width = 80, height = 28, margin = (0, 4), stylesheets = [SPIN_CSS, COMPACT_CSS])
+		self.lo = pn.widgets.FloatInput(placeholder = "min", step = 0.05, **small)
+		self.hi = pn.widgets.FloatInput(placeholder = "max", step = 0.05, **small)
+		self.auto = pn.widgets.Checkbox(name = "auto", value = True, margin = (5, 6), styles = {"font-size": "12px"})
+		self.toggle = pn.widgets.ToggleIcon(icon = "adjustments-horizontal", active_icon = "x",
+											size = "1em", description = "Colour range", margin = (4, 6),
+											styles = {"opacity": "0.45"})
+		self.controls = pn.Row(self.lo, self.hi, self.auto, visible = False, margin = 0)
+		self.toggle.param.watch(lambda e: setattr(self.controls, "visible", e.new), "value")
+		self.lo.param.watch(self._on_manual, "value")
+		self.hi.param.watch(self._on_manual, "value")
+		self.auto.param.watch(lambda e: self._apply(), "value")
+		row = dict(width = width) if width else dict(sizing_mode = "stretch_width")
+		self.view = pn.Row(pn.HSpacer(), self.controls, self.toggle, height = 30, margin = (0, 0, -6, 0), **row)
+
+	def set_auto_range(self, lo, hi):
+		"""New data: remember its percentile range (shown in the fields while on auto)."""
+		self.auto_range = (lo, hi)
+		if self.auto.value:
+			self._show(lo, hi)
+		self._apply()
+
+	def _show(self, lo, hi):
+		self._syncing = True
+		self.lo.value, self.hi.value = round(lo, 3), round(hi, 3)
+		self._syncing = False
+
+	def _on_manual(self, event):
+		if not self._syncing:
+			self.auto.value = False			# triggers _apply
+			self._apply()
+
+	def _apply(self):
+		if self.auto.value:
+			lo, hi = self.auto_range
+			self._show(lo, hi)
+		else:
+			lo, hi = self.lo.value, self.hi.value
+			if lo is None or hi is None or not hi > lo:
+				return
+		self.mapper.update(low = lo, high = hi)
+
+
 class CarpetApp:
 	def __init__(self):
 		self._dirty = set()
@@ -136,8 +202,9 @@ class CarpetApp:
 		d = DEFAULTS
 		lo, hi = math.log10(d["zmin_mm"] * 1e-3), math.log10(d["zdet"])
 		fmt = lambda: CustomJSTickFormatter(code = LOG_SLIDER_FORMAT)
-		full = dict(width = FULL, stylesheets = [SPIN_CSS])
-		half = dict(width = HALF, stylesheets = [SPIN_CSS])
+		select_css = SELECT_CSS % dict(fill = "%23d0d0d0" if self._dark else "%23555555")
+		full = dict(width = FULL, stylesheets = [SPIN_CSS, select_css])
+		half = dict(width = HALF, stylesheets = [SPIN_CSS, select_css])
 
 		# geometry
 		self.zdet = pn.widgets.FloatInput(name = "Detector distance [m]", value = d["zdet"], start = 0.01, step = 0.01, **full)
@@ -160,12 +227,16 @@ class CarpetApp:
 		self.show_vis = pn.widgets.Checkbox(name = "Show visibility", value = True)
 
 		# lattice & beam
+		self.lattice_type = pn.widgets.RadioButtonGroup(options = ["Mesh", "Inverse"], value = "Mesh",
+														button_type = "primary", button_style = "outline", width = FULL,
+														description = "Mesh: lines of material, square holes. "
+																	  "Inverse: the stripes are cut out of the plate, material squares remain.")
 		self.energy = pn.widgets.FloatInput(name = "Energy [keV]", value = 10.0, start = 1, step = 0.5, **half)
 		self.source = pn.widgets.FloatInput(name = "Source FWHM [µm]", value = 0.0, start = 0, step = 0.5, **half)
 		self.material = pn.widgets.TextInput(name = "Material (xraylib)", value = "Si", **half)
 		self.density = pn.widgets.FloatInput(name = "Density [g/cm³]", value = 2.33, start = 0.01, step = 0.01, **half)
 		self.period = pn.widgets.FloatInput(name = "Period g [µm]", value = 10.0, start = 0.01, step = 0.5, **half)
-		self.duty = pn.widgets.FloatInput(name = "Duty cycle", value = round(1 / 3, 4), start = 0.0, end = 1.0, step = 0.01, **half)
+		self.duty = pn.widgets.FloatInput(name = "Duty cycle (stripe / g)", value = round(1 / 3, 4), start = 0.0, end = 1.0, step = 0.01, **half)
 		self.thickness = pn.widgets.FloatInput(name = "Thickness [µm]", value = 8.5, start = 0, step = 0.5, **half)
 
 		# detector & numerics
@@ -199,6 +270,7 @@ class CarpetApp:
 
 		# --- carpet and visibility in one grid: shared x axis, aligned frames, one toolbar
 		self.carpet_mapper = LinearColorMapper(palette = CARPET_PALETTE, nan_color = (0, 0, 0, 0))
+		self.carpet_crange = ColorRange(self.carpet_mapper)
 		self.carpet_src = ColumnDataSource(dict(image = [np.zeros((2, 2), dtype = np.float32)], x = [0], y = [0], dw = [1], dh = [1]))
 		self.carpet_fig = figure(height = 360, sizing_mode = "stretch_width", min_border_left = 80,
 								 tools = "pan,wheel_zoom,box_zoom,reset,save",
@@ -249,8 +321,8 @@ class CarpetApp:
 						 x_axis_label = "detector pixel", y_axis_label = "detector pixel")
 			fig.toolbar.autohide = True
 			fig.image(image = "image", x = "x", y = "y", dw = "dw", dh = "dh", color_mapper = mapper, source = src)
-			fig.add_layout(ColorBar(color_mapper = mapper, width = 10), "right")
-			self.img[plane] = dict(fig = fig, src = src, mapper = mapper)
+			fig.add_layout(ColorBar(color_mapper = mapper, width = 10, title = "I / I₀"), "right")
+			self.img[plane] = dict(fig = fig, src = src, mapper = mapper, crange = ColorRange(mapper, width = 520))
 
 		self.stats = pn.pane.HTML("", width = 420, margin = (40, 10))
 		# loading overlay goes on a wrapping Column (setting it on a Bokeh pane itself is not supported)
@@ -271,7 +343,7 @@ class CarpetApp:
 		self.show_vis.param.watch(lambda e: setattr(self.vis_fig, "visible", e.new), "value")
 		self.zdet.param.watch(self._on_bounds, "value")
 		self.zmin.param.watch(self._on_bounds, "value")
-		for w in (self.energy, self.material, self.density, self.period, self.duty, self.thickness,
+		for w in (self.lattice_type, self.energy, self.material, self.density, self.period, self.duty, self.thickness,
 				  self.source, self.pixel, self.binning, self.nx, self.n_cell, self.device):
 			w.param.watch(lambda e: self._request("images", "carpet"), "value")
 
@@ -281,7 +353,7 @@ class CarpetApp:
 			return
 		for key, w in dict(zdet = self.zdet, zlat = self.zlat_in, zobj = self.zobj_in, plane = self.plane,
 						   cmin = self.c_min_in, cmax = self.c_max_in, steps = self.n_steps, vis = self.show_vis,
-						   E = self.energy, mat = self.material, rho = self.density, g = self.period, dc = self.duty,
+						   lat = self.lattice_type, E = self.energy, mat = self.material, rho = self.density, g = self.period, dc = self.duty,
 						   d = self.thickness, src = self.source, px = self.pixel, bin = self.binning, nx = self.nx,
 						   zmin = self.zmin).items():
 			pn.state.location.sync(w, {"value": key})
@@ -384,6 +456,7 @@ class CarpetApp:
 			binning = self.binning.value, z_lat = zlat, z_obj = zobj,
 			period = self.period.value * 1e-6, duty_cycle = self.duty.value, thickness = self.thickness.value * 1e-6,
 			material = self.material.value, density = self.density.value, source_size = self.source.value * 1e-6,
+			inverse = self.lattice_type.value == "Inverse",
 			n_cell = self.n_cell.value, device = None if self.device.value == "auto" else self.device.value)
 
 	@staticmethod
@@ -457,7 +530,7 @@ class CarpetApp:
 			image = block_mean(c["carpet"].T, DISPLAY_MAX, len(zl_mm)).astype(np.float32)
 			self.carpet_src.data = dict(image = [image], x = [zl_mm[0] - dz / 2], y = [0],
 										dw = [zl_mm[-1] - zl_mm[0] + dz], dh = [n_det])
-			self.carpet_mapper.update(**dict(zip(("low", "high"), finite_range(image))))
+			self.carpet_crange.set_auto_range(*finite_range(image))
 			self.carpet_fig.x_range.update(start = zl_mm[0] - dz / 2, end = zl_mm[-1] + dz / 2)
 			self.carpet_fig.y_range.update(start = 0, end = n_det)
 			under = (f" — under-resolved, needs {c['n_required']}"
@@ -477,7 +550,7 @@ class CarpetApp:
 				fig = self.img[p]
 				# image arrays are (row = y, col = x); the backend uses (x, y) indexing
 				fig["src"].data = dict(image = [im.T], x = [0], y = [0], dw = [n_det], dh = [n_det])
-				fig["mapper"].update(**dict(zip(("low", "high"), finite_range(im))))
+				fig["crange"].set_auto_range(*finite_range(im))
 				fig["fig"].x_range.update(start = 0, end = n_det)
 				fig["fig"].y_range.update(start = 0, end = n_det)
 				fig["fig"].title.text = f"At {p}  (z = {geo['z'] * 1e3:.2f} mm)  —  V = {r[p]['visibility']:.3f}"
@@ -527,6 +600,7 @@ class CarpetApp:
 			self.n_steps,
 			self.show_vis,
 			section("Lattice & beam",
+					self.lattice_type,
 					pn.Row(self.energy, self.source), pn.Row(self.material, self.density),
 					pn.Row(self.period, self.duty), pn.Row(self.thickness)),
 			section("Detector & numerics",
@@ -534,9 +608,10 @@ class CarpetApp:
 		]
 		main = [
 			pn.pane.Bokeh(self.beam_fig, sizing_mode = "stretch_width"),
+			self.carpet_crange.view,
 			self.carpet_pane,
-			pn.FlexBox(pn.pane.Bokeh(self.img["object"]["fig"]), pn.pane.Bokeh(self.img["detector"]["fig"]),
-					   self.stats),
+			pn.FlexBox(*[pn.Column(self.img[p]["crange"].view, pn.pane.Bokeh(self.img[p]["fig"]))
+						 for p in ("object", "detector")], self.stats),
 		]
 		target, target_key, icon = ("light", "default", SUN) if self._dark else ("dark", "dark", MOON)
 		toggle = pn.pane.HTML(THEME_TOGGLE.format(target = target, target_key = target_key, icon = icon),
