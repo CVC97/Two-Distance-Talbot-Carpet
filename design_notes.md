@@ -215,6 +215,24 @@ reloads the page with `?theme=…`.
 - **Carpet and visibility share one `gridplot`**: same x range, one toolbar, aligned frames. The
   visibility plot carries a transparent copy of the carpet's colour bar so both frames have the same width.
 - The visibility y-axis zooms to the data (rounded to 0.05) so small differences stay visible.
+- **Talbot axis.** The shared x axis is labelled in `z_eff / z_T` (`z_T = 2g²/λ`) of the carpet plane
+  instead of mm. The data coordinate stays `z_lat` in mm, and the hover gives both. A `CustomJSTicker`
+  places ticks at round Talbot fractions in the visible range, so zooming keeps working. Because
+  `z_eff = z_lat (z − z_lat)/z` is symmetric about `z/2`, a value can appear twice. In the default
+  geometry the carpet covers only `z_eff/z_T` ≈ 0.0025–0.018, so mm labels said little about where the
+  structure comes from.
+- **Talbot orders** (`z_eff = m · z_T/2`, two lattice positions per order, `talbot_positions()`):
+  - in the beamline strip, thin orange lines for whole orders (`z_T`, `2 z_T`, …) of the object plane
+    only, without labels (they were cut off); hover gives order and position. Detector orders cluttered
+    the strip and mostly lie behind the object.
+  - in the carpet (white) and visibility plot (grey), for the carpet plane, only where they fall into
+    the interval.
+
+  At the object (150 mm) no order is reachable (`max z_eff/z_T = 0.023`); at the detector only `z_T/2`,
+  at 0.996 m and 4.235 m. There the visibility drops to ≈ 0.03. This is physical, not an artefact: the
+  half-Talbot image is the input transmission shifted by `g/2` (checked to 2·10⁻¹¹), and the
+  transmission of this nearly pure phase lattice (3 % absorption) has almost no intensity contrast.
+  Phase contrast lives at the fractional distances in between.
 - Carpet colour map: *inferno* (perceptually uniform). Images stay grey.
 - **Colour ranges** default to the 0.5–99.5 % percentiles of the data. A faint icon at the top right of
   each plot (not in the sidebar, since it is a minor, per-plot setting) reveals min/max fields and an

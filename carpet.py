@@ -456,3 +456,26 @@ class TwoDistanceCarpet:
 
 	def get_carpet_at_detector(self, interval, nx = 1024):
 		return self.get_carpet(interval, "detector", nx)[2]
+
+	def talbot_fraction(self, plane, zlats):
+		"""z_eff / z_T for lattice positions zlats (0 at the source and at the plane, max at z/2)."""
+		z = self._plane_distance(plane)
+		zlats = np.asarray(zlats, dtype = float)
+		return zlats * (z - zlats) / z / self.z_talbot
+
+	def talbot_positions(self, plane, max_order = 50):
+		"""
+		Lattice positions where z_eff = m z_T / 2 (m = 1, 2, ...) for `plane`.
+
+		z_eff = z_lat (z - z_lat) / z is symmetric under z_lat <-> z - z_lat, so
+		every order that is reachable at all (m z_T / 2 <= z / 4) occurs at two
+		lattice positions. Returns a list of (m, z_lat) sorted by z_lat.
+		"""
+		z = self._plane_distance(plane)
+		half = self.z_talbot / 2
+		m_max = min(int(np.floor(z / 4 / half)), max_order)
+		out = set()
+		for m in range(1, m_max + 1):
+			s = np.sqrt(max(z * z - 4 * z * m * half, 0.0))
+			out.update({(m, (z - s) / 2), (m, (z + s) / 2)})
+		return sorted(out, key = lambda p: p[1])

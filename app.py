@@ -19,7 +19,7 @@ import math
 import numpy as np
 import panel as pn
 from bokeh.layouts import gridplot
-from bokeh.models import (BoxAnnotation, ColorBar, ColumnDataSource, CustomJSTickFormatter,
+from bokeh.models import (BoxAnnotation, ColorBar, ColumnDataSource, CustomJSTicker, CustomJSTickFormatter,
 						  HoverTool, LinearColorMapper, Range1d, Span)
 from bokeh.palettes import Greys256, Inferno256
 from bokeh.plotting import figure
@@ -50,6 +50,31 @@ LOG_SLIDER_FORMAT = """
 """
 DISTANCE_AXIS_FORMAT = """
 	return tick < 1 ? (tick * 1e3).toPrecision(3) + ' mm' : tick.toPrecision(3) + ' m';
+"""
+
+# Talbot axis of the carpet / visibility plot. The data coordinate stays the lattice position in mm;
+# ticks sit at round values of z_eff / z_T = z_lat (z - z_lat) / (z z_T) (args z, zT in mm), computed for
+# the visible range, so zooming keeps working. z_eff is symmetric about z / 2: a value can occur twice.
+TALBOT_TICKS = """
+	const a = Math.max(cb_data.start, 0), b = Math.min(cb_data.end, z);
+	if (!(b > a) || !(zT > 0)) return [];
+	const r = (t) => t * (z - t) / (z * zT);
+	const rmin = Math.min(r(a), r(b));
+	const rmax = (a < z / 2 && z / 2 < b) ? r(z / 2) : Math.max(r(a), r(b));
+	if (!(rmax > rmin)) return [];
+	const raw = (rmax - rmin) / 6, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+	const step = (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p / DIVISIONS;
+	const ticks = [];
+	for (let k = Math.ceil(rmin / step - 1e-9); k <= Math.floor(rmax / step + 1e-9); k++) {
+		const s = Math.sqrt(Math.max(z * z - 4 * z * zT * k * step, 0));
+		for (const t of [(z - s) / 2, (z + s) / 2])
+			if (t >= a && t <= b && !ticks.some((u) => Math.abs(u - t) < 1e-9 * z)) ticks.push(t);
+	}
+	return ticks.sort((u, v) => u - v);
+"""
+TALBOT_FORMAT = """
+	const v = tick * (z - tick) / (z * zT);
+	return String(Number(v.toPrecision(4)));
 """
 
 # up/down arrows of number inputs: use the theme's text colour (invisible in dark mode otherwise)
@@ -95,6 +120,13 @@ THEME_TOGGLE = """
 	{icon}
 </button>
 """
+
+
+def talbot_label(m):
+	"""z_eff = m z_T / 2 as a short label: T/2, T, 3T/2, 2T, ..."""
+	if m % 2:
+		return "T/2" if m == 1 else f"{m}T/2"
+	return "T" if m == 2 else f"{m // 2}T"
 
 
 def block_mean(a, max_rows = DISPLAY_MAX, max_cols = DISPLAY_MAX):
@@ -224,7 +256,6 @@ class CarpetApp:
 		self.c_min_in = pn.widgets.FloatInput(name = "From [mm]", value = d["carpet_mm"][0], step = 0.1, start = 0, **half)
 		self.c_max_in = pn.widgets.FloatInput(name = "To [mm]", value = d["carpet_mm"][1], step = 0.1, start = 0, **half)
 		self.n_steps = pn.widgets.IntInput(name = "Carpet steps", value = d["n_steps"], start = 2, end = 2000, step = 10, **full)
-		self.show_vis = pn.widgets.Checkbox(name = "Show visibility", value = True)
 
 		# lattice & beam
 		self.lattice_type = pn.widgets.RadioButtonGroup(options = ["Mesh", "Inverse"], value = "Mesh",
@@ -262,6 +293,11 @@ class CarpetApp:
 		self.beam_fig.xaxis.axis_label = "distance from source (log scale)"
 		self.beam_carpet_box = BoxAnnotation(fill_color = "#999999", fill_alpha = 0.25, line_alpha = 0)
 		self.beam_fig.add_layout(self.beam_carpet_box)
+		# lattice positions where z_eff = m z_T (whole orders) at the object plane: thin orange lines, hover only
+		self.talbot_src = ColumnDataSource(dict(x = [], desc = []))
+		talbot_lines = self.beam_fig.segment(x0 = "x", x1 = "x", y0 = -0.45, y1 = 0.45, line_color = C_OBJECT,
+											 line_width = 1.5, line_alpha = 0.9, source = self.talbot_src)
+		self.beam_fig.add_tools(HoverTool(renderers = [talbot_lines], tooltips = "@desc", mode = "mouse"))
 		self.beam_src = ColumnDataSource(dict(x = [zlat, zobj, zdet], name = ["lattice", "object", "detector"],
 											  color = [C_LATTICE, C_OBJECT, C_DETECTOR]))
 		self.beam_fig.segment(x0 = "x", x1 = "x", y0 = -0.6, y1 = 0.6, color = "color", line_width = 4, source = self.beam_src)
@@ -278,7 +314,15 @@ class CarpetApp:
 								 x_range = Range1d(0, 1), y_range = Range1d(0, 1))
 		self.carpet_fig.image(image = "image", x = "x", y = "y", dw = "dw", dh = "dh",
 							  color_mapper = self.carpet_mapper, source = self.carpet_src)
+		talbot_args = dict(z = 1.0, zT = 1.0)									# set in _apply
+		self.talbot_ticker = CustomJSTicker(args = talbot_args, major_code = TALBOT_TICKS.replace("DIVISIONS", "1"),
+											minor_code = TALBOT_TICKS.replace("DIVISIONS", "5"))
+		self.talbot_format = CustomJSTickFormatter(args = talbot_args, code = TALBOT_FORMAT)
+		self.carpet_fig.xaxis.ticker = self.talbot_ticker
 		self.carpet_fig.xaxis.major_label_text_font_size = "0px"		# labels live on the visibility axis
+		# Talbot orders of the carpet plane (lattice positions, mm)
+		self.talbot_plane_src = ColumnDataSource(dict(x = []))
+		self.carpet_fig.vspan(x = "x", source = self.talbot_plane_src, line_color = "white", line_alpha = 0.6, line_width = 1)
 		self.carpet_span = Span(location = zlat * 1e3, dimension = "height", line_color = "white",
 								line_dash = "dashed", line_width = 1.5)
 		self.carpet_fig.add_layout(self.carpet_span)
@@ -286,15 +330,19 @@ class CarpetApp:
 											hatch_pattern = "/", hatch_alpha = 0.3, hatch_color = C_OBJECT)
 		self.carpet_fig.add_layout(self.carpet_invalid)
 
-		self.vis_src = ColumnDataSource(dict(z = [], v = []))
+		self.vis_src = ColumnDataSource(dict(z = [], v = [], r = []))
 		self.vis_now = ColumnDataSource(dict(z = [], v = []))
 		self.vis_fig = figure(height = 190, sizing_mode = "stretch_width", min_border_left = 80,
 							  tools = "pan,wheel_zoom,reset,save",
 							  x_range = self.carpet_fig.x_range, y_range = Range1d(0, 1.02),
-							  x_axis_label = "lattice position z_lat [mm]", y_axis_label = "visibility")
-		self.vis_fig.line("z", "v", source = self.vis_src, line_width = 2, color = C_LATTICE)
+							  x_axis_label = "Talbot fraction  z_eff / z_T", y_axis_label = "visibility")
+		self.vis_fig.xaxis.ticker = self.talbot_ticker
+		self.vis_fig.xaxis.formatter = self.talbot_format
+		self.vis_fig.vspan(x = "x", source = self.talbot_plane_src, line_color = C_DETECTOR, line_width = 1.5)
+		vis_line = self.vis_fig.line("z", "v", source = self.vis_src, line_width = 2, color = C_LATTICE)
 		self.vis_fig.scatter("z", "v", source = self.vis_now, size = 9, color = C_OBJECT)
-		self.vis_fig.add_tools(HoverTool(tooltips = [("z_lat", "@z{0.000} mm"), ("V", "@v{0.000}")], mode = "vline"))
+		self.vis_fig.add_tools(HoverTool(renderers = [vis_line], mode = "vline",
+										 tooltips = [("z_lat", "@z{0.000} mm"), ("z_eff / z_T", "@r{0.00000}"), ("V", "@v{0.000}")]))
 		self.vis_span = Span(location = zlat * 1e3, dimension = "height", line_color = C_LATTICE,
 							 line_dash = "dashed", line_width = 1.5)
 		self.vis_fig.add_layout(self.vis_span)
@@ -340,19 +388,21 @@ class CarpetApp:
 		self.c_max_in.param.watch(self._on_carpet_inputs, "value")
 		self.plane.param.watch(self._on_plane, "value")
 		self.n_steps.param.watch(lambda e: self._request("carpet"), "value")
-		self.show_vis.param.watch(lambda e: setattr(self.vis_fig, "visible", e.new), "value")
 		self.zdet.param.watch(self._on_bounds, "value")
 		self.zmin.param.watch(self._on_bounds, "value")
 		for w in (self.lattice_type, self.energy, self.material, self.density, self.period, self.duty, self.thickness,
 				  self.source, self.pixel, self.binning, self.nx, self.n_cell, self.device):
 			w.param.watch(lambda e: self._request("images", "carpet"), "value")
 
+		for w in (self.energy, self.period):
+			w.param.watch(lambda e: self._update_markers(), "value")
+
 	def _sync_url(self):
 		"""Mirror the main inputs into the URL query (restored on reload / shared links)."""
 		if pn.state.location is None:
 			return
 		for key, w in dict(zdet = self.zdet, zlat = self.zlat_in, zobj = self.zobj_in, plane = self.plane,
-						   cmin = self.c_min_in, cmax = self.c_max_in, steps = self.n_steps, vis = self.show_vis,
+						   cmin = self.c_min_in, cmax = self.c_max_in, steps = self.n_steps,
 						   lat = self.lattice_type, E = self.energy, mat = self.material, rho = self.density, g = self.period, dc = self.duty,
 						   d = self.thickness, src = self.source, px = self.pixel, bin = self.binning, nx = self.nx,
 						   zmin = self.zmin).items():
@@ -439,6 +489,17 @@ class CarpetApp:
 		self.vis_span.location = zlat * 1e3
 		for box in (self.carpet_invalid, self.vis_invalid):
 			box.update(left = zobj * 1e3, visible = obj_mode)
+		self._update_talbot_strip()
+
+	def _update_talbot_strip(self):
+		"""Whole Talbot orders (z_eff = z_T, 2 z_T, ...) of the object plane in the beam strip."""
+		try:
+			rows = [(m, zl) for m, zl in self._model().talbot_positions("object") if m % 2 == 0]
+		except Exception:								# e.g. period 0 while typing
+			rows = []
+		self.talbot_src.data = dict(
+			x = [zl for _, zl in rows],
+			desc = [f"object: z_eff = {talbot_label(m).replace('T', ' z_T')} at z_lat = {zl * 1e3:.1f} mm" for m, zl in rows])
 
 
 	# ================================================================== computation
@@ -475,6 +536,8 @@ class CarpetApp:
 			zl, x, carpet, vis = model.get_carpet(interval, plane, nx, n_steps)
 			zl_valid = zl[(zl > 0) & (zl < model._plane_distance(plane))]
 			out["carpet"] = dict(zl = zl, x = x, carpet = carpet, vis = vis, plane = plane,
+								 z = model._plane_distance(plane), talbot_fraction = model.talbot_fraction(plane, zl),
+								 talbot = [z for _, z in model.talbot_positions(plane)],
 								 n_cell = model.cell_sampling(plane, zl_valid),
 								 n_required = model.required_cell_sampling(plane, zl_valid))
 		return out
@@ -539,7 +602,11 @@ class CarpetApp:
 										  f"({len(zl_mm)} steps, {c['n_cell']} samples/period{under})")
 			self.carpet_fig.yaxis.axis_label = ("detector pixel" if c["plane"] == "detector"
 												else "detector pixel (back-projected to object)")
-			self.vis_src.data = dict(z = zl_mm, v = c["vis"])
+			talbot_args = dict(z = c["z"] * 1e3, zT = r["z_talbot"] * 1e3)
+			for model in (self.talbot_ticker, self.talbot_format):
+				model.args = talbot_args
+			self.talbot_plane_src.data = dict(x = [z * 1e3 for z in c["talbot"]])
+			self.vis_src.data = dict(z = zl_mm, v = c["vis"], r = c["talbot_fraction"])
 			self.vis_fig.y_range.update(**dict(zip(("start", "end"), visibility_range(c["vis"]))))
 
 		if "object" in r:
@@ -598,7 +665,6 @@ class CarpetApp:
 			self.carpet_range,
 			pn.Row(self.c_min_in, self.c_max_in),
 			self.n_steps,
-			self.show_vis,
 			section("Lattice & beam",
 					self.lattice_type,
 					pn.Row(self.energy, self.source), pn.Row(self.material, self.density),
