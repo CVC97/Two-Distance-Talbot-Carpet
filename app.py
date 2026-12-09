@@ -19,8 +19,8 @@ import math
 import numpy as np
 import panel as pn
 from bokeh.layouts import gridplot
-from bokeh.models import (BoxAnnotation, ColorBar, ColumnDataSource, CustomJSTicker, CustomJSTickFormatter,
-						  HoverTool, LinearColorMapper, Range1d, Span)
+from bokeh.models import (BasicTicker, BasicTickFormatter, BoxAnnotation, ColorBar, ColumnDataSource, CustomJSTicker,
+						  CustomJSTickFormatter, HoverTool, LinearColorMapper, Range1d, Span)
 from bokeh.palettes import Greys256, Inferno256
 from bokeh.plotting import figure
 
@@ -30,7 +30,7 @@ pn.extension(notifications = True)
 
 # defaults: current setup from carpet.ipynb
 DEFAULTS = dict(zdet = 5.23167, zlat_mm = 9.071, zobj_mm = 150.0, zmin_mm = 1.0,
-				carpet_mm = (4.071, 29.071), n_steps = 250, nx = 2048, binning = 8)
+				carpet_mm = (4.071, 29.071), obj_carpet_mm = (10.0, 300.0), n_steps = 250, nx = 2048, binning = 8)
 DISPLAY_MAX = 512				# images are block-averaged to at most this size for display
 CARPET_PALETTE = list(Inferno256)
 IMAGE_PALETTE = list(Greys256)	# black = low, white = high
@@ -44,6 +44,10 @@ SIDEBAR_WIDTH = FULL + 60
 # colours that read on both light and dark backgrounds
 C_LATTICE, C_OBJECT, C_DETECTOR, C_ACCENT = "#3b82f6", "#f28e2b", "#9e9e9e", "#2f6db5"
 
+# carpet modes: what is scanned (the scanned element gets a shaded interval instead of a line in the beamline)
+MODES = {"No carpet": "none", "Move lattice": "lattice", "Move object": "object"}
+SPACINGS = {"Even steps in z_eff": "z_eff", "Even steps in z_obj": "z"}
+
 LOG_SLIDER_FORMAT = """
 	const z = Math.pow(10, tick);
 	return z < 1 ? (z * 1e3).toPrecision(4) + ' mm' : z.toPrecision(4) + ' m';
@@ -52,28 +56,35 @@ DISTANCE_AXIS_FORMAT = """
 	return tick < 1 ? (tick * 1e3).toPrecision(3) + ' mm' : tick.toPrecision(3) + ' m';
 """
 
-# Talbot axis of the carpet / visibility plot. The data coordinate stays the lattice position in mm;
-# ticks sit at round values of z_eff / z_T = z_lat (z - z_lat) / (z z_T) (args z, zT in mm), computed for
-# the visible range, so zooming keeps working. z_eff is symmetric about z / 2: a value can occur twice.
-TALBOT_TICKS = """
-	const a = Math.max(cb_data.start, 0), b = Math.min(cb_data.end, z);
+# Talbot axis of the object scan with even steps in z_obj: the data coordinate is the object position in mm;
+# ticks sit at round values of z_eff / z_T = zl (z - zl) / (z zT) (args zl, zT in mm), computed for the
+# visible range, so zooming keeps working. For a fixed lattice the map is monotonic: z = zl² / (zl - r zT).
+# Round values crowd right behind the lattice and spread out far from it, so ticks are added level by level
+# (coarse to fine round steps) and kept only if they are at least 1/TICKS of the visible range from the others.
+OBJECT_TALBOT_TICKS = """
+	const a = Math.max(cb_data.start, zl), b = cb_data.end;
 	if (!(b > a) || !(zT > 0)) return [];
-	const r = (t) => t * (z - t) / (z * zT);
-	const rmin = Math.min(r(a), r(b));
-	const rmax = (a < z / 2 && z / 2 < b) ? r(z / 2) : Math.max(r(a), r(b));
+	const r = (t) => zl * (t - zl) / (t * zT);
+	const rmin = r(a), rmax = r(b);
 	if (!(rmax > rmin)) return [];
-	const raw = (rmax - rmin) / 6, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
-	const step = (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p / DIVISIONS;
+	const gap = (cb_data.end - cb_data.start) / TICKS;
+	const raw = (rmax - rmin) / 4, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+	let step = (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p;
 	const ticks = [];
-	for (let k = Math.ceil(rmin / step - 1e-9); k <= Math.floor(rmax / step + 1e-9); k++) {
-		const s = Math.sqrt(Math.max(z * z - 4 * z * zT * k * step, 0));
-		for (const t of [(z - s) / 2, (z + s) / 2])
-			if (t >= a && t <= b && !ticks.some((u) => Math.abs(u - t) < 1e-9 * z)) ticks.push(t);
+	for (let level = 0; level < 8; level++, step /= (level % 2 ? 2 : 5)) {
+		const k0 = Math.ceil(rmin / step - 1e-9), k1 = Math.floor(rmax / step + 1e-9);
+		if (k1 - k0 > 5000) break;
+		for (let k = k0; k <= k1; k++) {
+			const d = zl - k * step * zT;
+			if (!(d > 0)) continue;
+			const t = zl * zl / d;
+			if (t >= a && t <= b && ticks.every((u) => Math.abs(u - t) >= gap)) ticks.push(t);
+		}
 	}
 	return ticks.sort((u, v) => u - v);
 """
-TALBOT_FORMAT = """
-	const v = tick * (z - tick) / (z * zT);
+OBJECT_TALBOT_FORMAT = """
+	const v = zl * (tick - zl) / (tick * zT);
 	return String(Number(v.toPrecision(4)));
 """
 
@@ -213,6 +224,53 @@ class ColorRange:
 		self.mapper.update(low = lo, high = hi)
 
 
+class LogInterval:
+	"""
+	An interval of positions on the beamline: a log-scale range slider (source to
+	detector) with exact From / To fields in mm, synced in both directions.
+	on_change() is called whenever the interval changes.
+	"""
+
+	def __init__(self, name, mm, lo, hi, color, on_change, full, half):
+		self.on_change = on_change
+		self._syncing = False
+		self.slider = pn.widgets.RangeSlider(
+			name = name, start = lo, end = hi, step = 1e-6, format = CustomJSTickFormatter(code = LOG_SLIDER_FORMAT),
+			value = tuple(math.log10(v * 1e-3) for v in mm), bar_color = color, **full)
+		self.lo_in = pn.widgets.FloatInput(name = "From [mm]", value = mm[0], step = 0.1, start = 0, **half)
+		self.hi_in = pn.widgets.FloatInput(name = "To [mm]", value = mm[1], step = 0.1, start = 0, **half)
+		self.slider.param.watch(self._on_slider, "value")
+		self.lo_in.param.watch(self._on_inputs, "value")
+		self.hi_in.param.watch(self._on_inputs, "value")
+		self.view = pn.Column(self.slider, pn.Row(self.lo_in, self.hi_in), margin = 0)
+
+	def meters(self):
+		return tuple(10**v for v in self.slider.value)
+
+	def set_bounds(self, lo, hi):
+		a, b = self.slider.value
+		self.slider.param.update(start = lo, end = hi, value = (min(max(a, lo), hi), min(max(b, lo), hi)))
+
+	def _on_slider(self, event):
+		if not self._syncing:
+			self._syncing = True
+			lo, hi = self.meters()
+			self.lo_in.value = round(lo * 1e3, 4)
+			self.hi_in.value = round(hi * 1e3, 4)
+			self._syncing = False
+		self.on_change()
+
+	def _on_inputs(self, event):
+		if self._syncing:
+			return
+		lo, hi = self.lo_in.value, self.hi_in.value
+		if not (lo and hi) or lo <= 0 or hi <= 0:
+			return
+		self._syncing = True
+		self.slider.value = (math.log10(min(lo, hi) * 1e-3), math.log10(max(lo, hi) * 1e-3))
+		self._syncing = False
+
+
 class CarpetApp:
 	def __init__(self):
 		self._dirty = set()
@@ -223,8 +281,9 @@ class CarpetApp:
 		self._build_widgets()
 		self._build_figures()
 		self._wire()
-		self._update_markers()
 		self._sync_url()
+		self._update_visibility()
+		self._update_markers()
 		self.template = self._layout()
 		pn.state.onload(lambda: self._request("images", "carpet"))
 
@@ -248,13 +307,20 @@ class CarpetApp:
 		self.zobj_in = pn.widgets.FloatInput(name = "Object [mm]", value = d["zobj_mm"], step = 0.1, start = 0, **half)
 
 		# carpet
-		self.plane = pn.widgets.RadioButtonGroup(options = ["At object", "At detector"], value = "At object",
-												 button_type = "primary", button_style = "outline", width = FULL)
-		self.carpet_range = pn.widgets.RangeSlider(
-			name = "Carpet interval (lattice position)", start = lo, end = hi, step = 1e-6, format = fmt(),
-			value = tuple(math.log10(v * 1e-3) for v in d["carpet_mm"]), bar_color = "#999999", width = FULL)
-		self.c_min_in = pn.widgets.FloatInput(name = "From [mm]", value = d["carpet_mm"][0], step = 0.1, start = 0, **half)
-		self.c_max_in = pn.widgets.FloatInput(name = "To [mm]", value = d["carpet_mm"][1], step = 0.1, start = 0, **half)
+		button = dict(button_type = "primary", button_style = "outline", width = FULL)
+		self.mode = pn.widgets.RadioButtonGroup(
+			options = list(MODES), value = "No carpet", **button,
+			description = "Move lattice: the lattice is scanned while the object or the detector stays fixed. "
+						  "Move object: the lattice stays fixed and the object plane is scanned (the carpet behind the lattice).")
+		self.plane = pn.widgets.RadioButtonGroup(options = ["At object", "At detector"], value = "At object", **button)
+		self.lat_interval = LogInterval("Lattice interval", d["carpet_mm"], lo, hi, C_LATTICE,
+										self._on_lat_interval, dict(width = FULL), half)
+		self.obj_interval = LogInterval("Object interval", d["obj_carpet_mm"], lo, hi, C_OBJECT,
+										self._on_obj_interval, dict(width = FULL), half)
+		self.spacing = pn.widgets.RadioButtonGroup(
+			options = list(SPACINGS), value = "Even steps in z_eff", **button,
+			description = "Even steps in z_eff: linear Talbot axis (textbook carpet), dense right behind the lattice. "
+						  "Even steps in z_obj: even in object position, the axis is labelled in Talbot fractions.")
 		self.n_steps = pn.widgets.IntInput(name = "Carpet steps", value = d["n_steps"], start = 2, end = 2000, step = 10, **full)
 
 		# lattice & beam
@@ -291,7 +357,9 @@ class CarpetApp:
 		self.beam_fig.ygrid.visible = False
 		self.beam_fig.xaxis.formatter = CustomJSTickFormatter(code = DISTANCE_AXIS_FORMAT)
 		self.beam_fig.xaxis.axis_label = "distance from source (log scale)"
-		self.beam_carpet_box = BoxAnnotation(fill_color = "#999999", fill_alpha = 0.25, line_alpha = 0)
+		# interval of the scanned element, in its colour; that element itself gets no line
+		self.beam_carpet_box = BoxAnnotation(fill_color = C_LATTICE, fill_alpha = 0.2, line_color = C_LATTICE,
+											 line_alpha = 0.8, line_width = 1, visible = False)
 		self.beam_fig.add_layout(self.beam_carpet_box)
 		# lattice positions where z_eff = m z_T (whole orders) at the object plane: thin orange lines, hover only
 		self.talbot_src = ColumnDataSource(dict(x = [], desc = []))
@@ -299,8 +367,9 @@ class CarpetApp:
 											 line_width = 1.5, line_alpha = 0.9, source = self.talbot_src)
 		self.beam_fig.add_tools(HoverTool(renderers = [talbot_lines], tooltips = "@desc", mode = "mouse"))
 		self.beam_src = ColumnDataSource(dict(x = [zlat, zobj, zdet], name = ["lattice", "object", "detector"],
-											  color = [C_LATTICE, C_OBJECT, C_DETECTOR]))
-		self.beam_fig.segment(x0 = "x", x1 = "x", y0 = -0.6, y1 = 0.6, color = "color", line_width = 4, source = self.beam_src)
+											  color = [C_LATTICE, C_OBJECT, C_DETECTOR], alpha = [1.0, 1.0, 1.0]))
+		self.beam_fig.segment(x0 = "x", x1 = "x", y0 = -0.6, y1 = 0.6, color = "color", line_alpha = "alpha",
+							  line_width = 4, source = self.beam_src)
 		self.beam_fig.text(x = "x", y = 0.75, text = "name", text_color = "color", text_align = "center",
 						   text_font_size = "11px", source = self.beam_src)
 
@@ -314,13 +383,15 @@ class CarpetApp:
 								 x_range = Range1d(0, 1), y_range = Range1d(0, 1))
 		self.carpet_fig.image(image = "image", x = "x", y = "y", dw = "dw", dh = "dh",
 							  color_mapper = self.carpet_mapper, source = self.carpet_src)
-		talbot_args = dict(z = 1.0, zT = 1.0)									# set in _apply
-		self.talbot_ticker = CustomJSTicker(args = talbot_args, major_code = TALBOT_TICKS.replace("DIVISIONS", "1"),
-											minor_code = TALBOT_TICKS.replace("DIVISIONS", "5"))
-		self.talbot_format = CustomJSTickFormatter(args = talbot_args, code = TALBOT_FORMAT)
-		self.carpet_fig.xaxis.ticker = self.talbot_ticker
+		# x axis per mode (see _set_x_axis): plain mm or z_eff / z_T, or object position in mm with Talbot ticks
+		self.basic_ticker, self.basic_format = BasicTicker(), BasicTickFormatter(use_scientific = False)
+		talbot_args = dict(zl = 1.0, zT = 1.0)									# set in _set_x_axis
+		self.talbot_ticker = CustomJSTicker(args = talbot_args, major_code = OBJECT_TALBOT_TICKS.replace("TICKS", "12"),
+											minor_code = OBJECT_TALBOT_TICKS.replace("TICKS", "60"))
+		self.talbot_format = CustomJSTickFormatter(args = talbot_args, code = OBJECT_TALBOT_FORMAT)
+		self.carpet_fig.xaxis.ticker = self.basic_ticker
 		self.carpet_fig.xaxis.major_label_text_font_size = "0px"		# labels live on the visibility axis
-		# Talbot orders of the carpet plane (lattice positions, mm)
+		# Talbot orders within the carpet (data coordinate of the x axis)
 		self.talbot_plane_src = ColumnDataSource(dict(x = []))
 		self.carpet_fig.vspan(x = "x", source = self.talbot_plane_src, line_color = "white", line_alpha = 0.6, line_width = 1)
 		self.carpet_span = Span(location = zlat * 1e3, dimension = "height", line_color = "white",
@@ -330,19 +401,20 @@ class CarpetApp:
 											hatch_pattern = "/", hatch_alpha = 0.3, hatch_color = C_OBJECT)
 		self.carpet_fig.add_layout(self.carpet_invalid)
 
-		self.vis_src = ColumnDataSource(dict(z = [], v = [], r = []))
-		self.vis_now = ColumnDataSource(dict(z = [], v = []))
+		# x: data coordinate of the axis, z: scanned position [mm], r: z_eff / z_T
+		self.vis_src = ColumnDataSource(dict(x = [], z = [], v = [], r = []))
+		self.vis_now = ColumnDataSource(dict(x = [], v = []))
 		self.vis_fig = figure(height = 190, sizing_mode = "stretch_width", min_border_left = 80,
 							  tools = "pan,wheel_zoom,reset,save",
 							  x_range = self.carpet_fig.x_range, y_range = Range1d(0, 1.02),
-							  x_axis_label = "Talbot fraction  z_eff / z_T", y_axis_label = "visibility")
-		self.vis_fig.xaxis.ticker = self.talbot_ticker
-		self.vis_fig.xaxis.formatter = self.talbot_format
+							  x_axis_label = "lattice position z_lat [mm]", y_axis_label = "visibility")
+		self.vis_fig.xaxis.ticker = self.basic_ticker
+		self.vis_fig.xaxis.formatter = self.basic_format
 		self.vis_fig.vspan(x = "x", source = self.talbot_plane_src, line_color = C_DETECTOR, line_width = 1.5)
-		vis_line = self.vis_fig.line("z", "v", source = self.vis_src, line_width = 2, color = C_LATTICE)
-		self.vis_fig.scatter("z", "v", source = self.vis_now, size = 9, color = C_OBJECT)
-		self.vis_fig.add_tools(HoverTool(renderers = [vis_line], mode = "vline",
-										 tooltips = [("z_lat", "@z{0.000} mm"), ("z_eff / z_T", "@r{0.00000}"), ("V", "@v{0.000}")]))
+		vis_line = self.vis_fig.line("x", "v", source = self.vis_src, line_width = 2, color = C_LATTICE)
+		self.vis_fig.scatter("x", "v", source = self.vis_now, size = 9, color = C_OBJECT)
+		self.vis_hover = HoverTool(renderers = [vis_line], mode = "vline")
+		self.vis_fig.add_tools(self.vis_hover)
 		self.vis_span = Span(location = zlat * 1e3, dimension = "height", line_color = C_LATTICE,
 							 line_dash = "dashed", line_width = 1.5)
 		self.vis_fig.add_layout(self.vis_span)
@@ -383,10 +455,9 @@ class CarpetApp:
 		self.positions.param.watch(self._on_positions, "value")
 		self.zlat_in.param.watch(self._on_position_inputs, "value")
 		self.zobj_in.param.watch(self._on_position_inputs, "value")
-		self.carpet_range.param.watch(self._on_carpet_range, "value")
-		self.c_min_in.param.watch(self._on_carpet_inputs, "value")
-		self.c_max_in.param.watch(self._on_carpet_inputs, "value")
+		self.mode.param.watch(self._on_mode, "value")
 		self.plane.param.watch(self._on_plane, "value")
+		self.spacing.param.watch(self._on_plane, "value")
 		self.n_steps.param.watch(lambda e: self._request("carpet"), "value")
 		self.zdet.param.watch(self._on_bounds, "value")
 		self.zmin.param.watch(self._on_bounds, "value")
@@ -401,8 +472,10 @@ class CarpetApp:
 		"""Mirror the main inputs into the URL query (restored on reload / shared links)."""
 		if pn.state.location is None:
 			return
-		for key, w in dict(zdet = self.zdet, zlat = self.zlat_in, zobj = self.zobj_in, plane = self.plane,
-						   cmin = self.c_min_in, cmax = self.c_max_in, steps = self.n_steps,
+		for key, w in dict(zdet = self.zdet, zlat = self.zlat_in, zobj = self.zobj_in,
+						   mode = self.mode, plane = self.plane, spacing = self.spacing,
+						   cmin = self.lat_interval.lo_in, cmax = self.lat_interval.hi_in,
+						   omin = self.obj_interval.lo_in, omax = self.obj_interval.hi_in, steps = self.n_steps,
 						   lat = self.lattice_type, E = self.energy, mat = self.material, rho = self.density, g = self.period, dc = self.duty,
 						   d = self.thickness, src = self.source, px = self.pixel, bin = self.binning, nx = self.nx,
 						   zmin = self.zmin).items():
@@ -411,10 +484,16 @@ class CarpetApp:
 	def _positions_m(self):
 		return tuple(10**v for v in self.positions.value)
 
-	def _carpet_m(self):
-		return tuple(10**v for v in self.carpet_range.value)
+	def _mode(self):
+		return MODES[self.mode.value]
+
+	def _spacing(self):
+		return SPACINGS[self.spacing.value]
 
 	def _plane_key(self):
+		"""Plane of the carpet: the object in 'Move object', the chosen plane in 'Move lattice'."""
+		if self._mode() == "object":
+			return "object"
 		return "object" if self.plane.value == "At object" else "detector"
 
 	def _on_positions(self, event):
@@ -426,9 +505,12 @@ class CarpetApp:
 			self._syncing = False
 		self._update_markers()
 		old = event.old or (None, None)
+		moved = lambda i: old[i] is None or abs(old[i] - event.new[i]) > 2e-6
 		what = {"images"}
-		# the object-plane carpet depends on where the object is; the lattice only moves the marker
-		if self._plane_key() == "object" and (old[1] is None or abs(old[1] - event.new[1]) > 2e-6):
+		# lattice scan at the object: depends on where the object is, the lattice only moves the marker;
+		# object scan: depends on where the lattice is, the object only moves the marker
+		mode = self._mode()
+		if (mode == "lattice" and self._plane_key() == "object" and moved(1)) or (mode == "object" and moved(0)):
 			what.add("carpet")
 		self._request(*what)
 
@@ -442,26 +524,26 @@ class CarpetApp:
 		self.positions.value = (math.log10(zlat * 1e-3), math.log10(max(zobj, zlat) * 1e-3))
 		self._syncing = False
 
-	def _on_carpet_range(self, event):
-		if not self._syncing:
-			self._syncing = True
-			lo, hi = self._carpet_m()
-			self.c_min_in.value = round(lo * 1e3, 4)
-			self.c_max_in.value = round(hi * 1e3, 4)
-			self._syncing = False
+	def _on_lat_interval(self):
 		self._update_markers()
-		self._request("carpet")
+		if self._mode() == "lattice":
+			self._request("carpet")
 
-	def _on_carpet_inputs(self, event):
-		if self._syncing:
-			return
-		lo, hi = self.c_min_in.value, self.c_max_in.value
-		if not (lo and hi) or lo <= 0 or hi <= 0:
-			return
-		self._syncing = True
-		self.carpet_range.value = (math.log10(min(lo, hi) * 1e-3), math.log10(max(lo, hi) * 1e-3))
-		self._syncing = False
+	def _on_obj_interval(self):
+		self._update_markers()
+		if self._mode() == "object":
+			self._request("carpet")
 
+	def _on_mode(self, event):
+		self._update_visibility()
+		self._on_plane(event)
+
+	def _update_visibility(self):
+		"""Show only the controls and plots of the current carpet mode."""
+		mode = self._mode()
+		self.plane.visible = self.lat_interval.view.visible = mode == "lattice"
+		self.obj_interval.view.visible = self.spacing.visible = mode == "object"
+		self.n_steps.visible = self.carpet_crange.view.visible = self.carpet_pane.visible = mode != "none"
 	def _on_plane(self, event):
 		self._update_markers()
 		self._request("images", "carpet")
@@ -471,35 +553,65 @@ class CarpetApp:
 		if not zdet or not zmin or zmin * 1e-3 >= zdet:
 			return
 		lo, hi = math.log10(zmin * 1e-3), math.log10(zdet)
-		for slider in (self.positions, self.carpet_range):
-			a, b = slider.value
-			slider.param.update(start = lo, end = hi, value = (min(max(a, lo), hi), min(max(b, lo), hi)))
+		a, b = self.positions.value
+		self.positions.param.update(start = lo, end = hi, value = (min(max(a, lo), hi), min(max(b, lo), hi)))
+		for interval in (self.lat_interval, self.obj_interval):
+			interval.set_bounds(lo, hi)
 		self.beam_fig.x_range.update(start = zmin * 1e-3, end = zdet * 1.5)
 		self._update_markers()
 		self._request("images", "carpet")
 
 	def _update_markers(self):
 		zlat, zobj = self._positions_m()
-		lo, hi = self._carpet_m()
-		obj_mode = self._plane_key() == "object"
-		self.beam_src.data = dict(x = [zlat, zobj, self.zdet.value], name = ["lattice", "object", "detector"],
-								  color = [C_LATTICE, C_OBJECT, C_DETECTOR])
-		self.beam_carpet_box.update(left = lo, right = hi)
-		self.carpet_span.location = zlat * 1e3
-		self.vis_span.location = zlat * 1e3
+		mode = self._mode()
+		x, alpha = [zlat, zobj, self.zdet.value], [1.0, 1.0, 1.0]
+		names = ["lattice", "object", "detector"]
+		# the scanned element has no fixed position: no line, its label sits in the middle of its interval
+		if mode != "none":
+			i, color, interval = (0, C_LATTICE, self.lat_interval) if mode == "lattice" else (1, C_OBJECT, self.obj_interval)
+			lo, hi = interval.meters()
+			x[i], alpha[i], names[i] = math.sqrt(lo * hi), 0.0, f"◂ {names[i]} ▸"
+			self.beam_carpet_box.update(left = lo, right = hi, fill_color = color, line_color = color, visible = True)
+		else:
+			self.beam_carpet_box.visible = False
+		self.beam_src.data = dict(x = x, name = names, color = [C_LATTICE, C_OBJECT, C_DETECTOR], alpha = alpha)
+		# current position of the scanned element in the carpet (where the images below are taken)
+		now = self._x_now(zlat, zobj)
+		self.carpet_span.location = self.vis_span.location = now
 		for box in (self.carpet_invalid, self.vis_invalid):
-			box.update(left = zobj * 1e3, visible = obj_mode)
+			box.update(left = zobj * 1e3, visible = mode == "lattice" and self._plane_key() == "object")
 		self._update_talbot_strip()
 
-	def _update_talbot_strip(self):
-		"""Whole Talbot orders (z_eff = z_T, 2 z_T, ...) of the object plane in the beam strip."""
+	def _x_now(self, zlat, zobj):
+		"""Current position of the scanned element in the carpet's x coordinate (None if undefined)."""
+		mode = self._mode()
+		if mode != "object":
+			return zlat * 1e3
+		if self._spacing() == "z":
+			return zobj * 1e3
+		if not zobj > zlat:
+			return None
 		try:
-			rows = [(m, zl) for m, zl in self._model().talbot_positions("object") if m % 2 == 0]
+			return zlat * (zobj - zlat) / zobj / self._model().z_talbot
+		except Exception:								# e.g. period 0 while typing
+			return None
+
+	def _update_talbot_strip(self):
+		"""
+		Whole Talbot orders (z_eff = z_T, 2 z_T, ...) in the beam strip: lattice positions for the
+		object plane, or, when the object is scanned, object positions behind the fixed lattice.
+		"""
+		try:
+			model = self._model()
+			if self._mode() == "object":
+				rows = [(m, z) for m, z in model.talbot_object_positions() if m % 2 == 0]
+				fmt = lambda m, z: f"z_eff = {talbot_label(m).replace('T', ' z_T')} at z_obj = {z * 1e3:.1f} mm"
+			else:
+				rows = [(m, zl) for m, zl in model.talbot_positions("object") if m % 2 == 0]
+				fmt = lambda m, zl: f"object: z_eff = {talbot_label(m).replace('T', ' z_T')} at z_lat = {zl * 1e3:.1f} mm"
 		except Exception:								# e.g. period 0 while typing
 			rows = []
-		self.talbot_src.data = dict(
-			x = [zl for _, zl in rows],
-			desc = [f"object: z_eff = {talbot_label(m).replace('T', ' z_T')} at z_lat = {zl * 1e3:.1f} mm" for m, zl in rows])
+		self.talbot_src.data = dict(x = [z for _, z in rows], desc = [fmt(m, z) for m, z in rows])
 
 
 	# ================================================================== computation
@@ -521,7 +633,7 @@ class CarpetApp:
 			n_cell = self.n_cell.value, device = None if self.device.value == "auto" else self.device.value)
 
 	@staticmethod
-	def _compute(model, what, plane, nx, interval, n_steps):
+	def _compute(model, what, mode, plane, nx, interval, n_steps, spacing):
 		# axes are in physical (unbinned) detector pixels: 0 ... nx * binning
 		out = {"props": model.lattice_properties(), "z_talbot": model.z_talbot, "n_det": nx * model.binning}
 		if "images" in what:
@@ -532,14 +644,25 @@ class CarpetApp:
 				out[p] = dict(geo = geo, image = image,
 							  visibility = model.visibility(p) if geo["valid"] else float("nan"),
 							  n_cell = model.cell_sampling(p), n_required = model.required_cell_sampling(p))
-		if "carpet" in what:
+		if "carpet" in what and mode == "lattice":
 			zl, x, carpet, vis = model.get_carpet(interval, plane, nx, n_steps)
-			zl_valid = zl[(zl > 0) & (zl < model._plane_distance(plane))]
-			out["carpet"] = dict(zl = zl, x = x, carpet = carpet, vis = vis, plane = plane,
-								 z = model._plane_distance(plane), talbot_fraction = model.talbot_fraction(plane, zl),
-								 talbot = [z for _, z in model.talbot_positions(plane)],
+			z = model._plane_distance(plane)
+			zl_valid = zl[(zl > 0) & (zl < z)]
+			out["carpet"] = dict(mode = mode, plane = plane, pos = zl, x = zl * 1e3, carpet = carpet, vis = vis,
+								 r = model.talbot_fraction(plane, zl),
+								 orders = [z * 1e3 for _, z in model.talbot_positions(plane)],
 								 n_cell = model.cell_sampling(plane, zl_valid),
 								 n_required = model.required_cell_sampling(plane, zl_valid))
+		elif "carpet" in what and mode == "object":
+			c = dict(mode = mode, plane = "object", spacing = spacing, zlat = model.zlat, interval = interval)
+			if interval[1] > model.zlat:
+				zs, u, carpet, vis = model.get_object_carpet(interval, nx, n_steps, spacing)
+				r = model.talbot_fraction_object(zs)
+				c.update(pos = zs, x = r if spacing == "z_eff" else zs * 1e3, carpet = carpet, vis = vis, r = r,
+						 orders = [m / 2 if spacing == "z_eff" else z * 1e3 for m, z in model.talbot_object_positions()],
+						 n_cell = model.cell_sampling("object", model.zlat, zs),
+						 n_required = model.required_cell_sampling("object", model.zlat, zs))
+			out["carpet"] = c
 		return out
 
 	async def _ui(self, fn):
@@ -571,9 +694,16 @@ class CarpetApp:
 			while self._dirty:
 				what = set(self._dirty)
 				self._dirty.clear()
+				if self._mode() == "none":
+					what.discard("carpet")
+				if not what:
+					continue
 				# only the (slower) carpet shows a loading overlay; image updates are near-instant
 				await self._ui(lambda: self._set_loading("carpet" in what))
-				args = (self._model(), what, self._plane_key(), self.nx.value, self._carpet_m(), self.n_steps.value)
+				mode = self._mode()
+				interval = self.obj_interval.meters() if mode == "object" else self.lat_interval.meters()
+				args = (self._model(), what, mode, self._plane_key(), self.nx.value, interval, self.n_steps.value,
+						self._spacing())
 				try:
 					result = await asyncio.to_thread(self._compute, *args)
 				except Exception as exc:			# bad material, impossible geometry, ...
@@ -586,29 +716,7 @@ class CarpetApp:
 
 	def _apply(self, r):
 		if "carpet" in r:
-			c = r["carpet"]
-			zl_mm, n_det = c["zl"] * 1e3, r["n_det"]
-			dz = zl_mm[1] - zl_mm[0] if len(zl_mm) > 1 else 1.0
-			# rows = transverse pixels (downsampled for display), columns = carpet steps (kept)
-			image = block_mean(c["carpet"].T, DISPLAY_MAX, len(zl_mm)).astype(np.float32)
-			self.carpet_src.data = dict(image = [image], x = [zl_mm[0] - dz / 2], y = [0],
-										dw = [zl_mm[-1] - zl_mm[0] + dz], dh = [n_det])
-			self.carpet_crange.set_auto_range(*finite_range(image))
-			self.carpet_fig.x_range.update(start = zl_mm[0] - dz / 2, end = zl_mm[-1] + dz / 2)
-			self.carpet_fig.y_range.update(start = 0, end = n_det)
-			under = (f" — under-resolved, needs {c['n_required']}"
-					 if c["n_required"] > c["n_cell"] and self.n_cell.value == "auto" else "")
-			self.carpet_fig.title.text = (f"Carpet at {c['plane']} — lattice scanned {zl_mm[0]:.3f} … {zl_mm[-1]:.3f} mm "
-										  f"({len(zl_mm)} steps, {c['n_cell']} samples/period{under})")
-			self.carpet_fig.yaxis.axis_label = ("detector pixel" if c["plane"] == "detector"
-												else "detector pixel (back-projected to object)")
-			talbot_args = dict(z = c["z"] * 1e3, zT = r["z_talbot"] * 1e3)
-			for model in (self.talbot_ticker, self.talbot_format):
-				model.args = talbot_args
-			self.talbot_plane_src.data = dict(x = [z * 1e3 for z in c["talbot"]])
-			self.vis_src.data = dict(z = zl_mm, v = c["vis"], r = c["talbot_fraction"])
-			self.vis_fig.y_range.update(**dict(zip(("start", "end"), visibility_range(c["vis"]))))
-
+			self._apply_carpet(r["carpet"], r)
 		if "object" in r:
 			for p in ("object", "detector"):
 				im = r[p]["image"].astype(np.float32)
@@ -621,9 +729,69 @@ class CarpetApp:
 				fig["fig"].x_range.update(start = 0, end = n_det)
 				fig["fig"].y_range.update(start = 0, end = n_det)
 				fig["fig"].title.text = f"At {p}  (z = {geo['z'] * 1e3:.2f} mm)  —  V = {r[p]['visibility']:.3f}"
-			zlat = r[self._plane_key()]["geo"]["zlat"]
-			self.vis_now.data = dict(z = [zlat * 1e3], v = [r[self._plane_key()]["visibility"]])
+			# current position of the scanned element on the visibility curve
+			geo, mode = r[self._plane_key()]["geo"], self._mode()
+			if mode == "object":
+				x = geo["z_eff_talbot"] if self._spacing() == "z_eff" else geo["z"] * 1e3
+			else:
+				x = geo["zlat"] * 1e3
+			self.vis_now.data = dict(x = [x], v = [r[self._plane_key()]["visibility"]])
 			self.stats.object = self._stats_html(r)
+
+	def _apply_carpet(self, c, r):
+		n_det = r["n_det"]
+		self._set_x_axis(c, r["z_talbot"])
+		if "carpet" not in c:						# object interval in front of the lattice: nothing to show
+			self.carpet_src.data = dict(image = [np.full((2, 2), np.nan, dtype = np.float32)], x = [0], y = [0], dw = [1], dh = [1])
+			self.vis_src.data = dict(x = [], z = [], v = [], r = [])
+			self.talbot_plane_src.data = dict(x = [])
+			self.carpet_fig.title.text = (f"Carpet behind the lattice — the object interval ({c['interval'][0] * 1e3:.3f} … "
+										  f"{c['interval'][1] * 1e3:.3f} mm) lies in front of the lattice "
+										  f"(z_lat = {c['zlat'] * 1e3:.3f} mm)")
+			return
+		xd = np.asarray(c["x"], dtype = float)
+		dx = xd[1] - xd[0] if len(xd) > 1 else 1.0
+		# rows = transverse pixels (downsampled for display), columns = carpet steps (kept)
+		image = block_mean(c["carpet"].T, DISPLAY_MAX, len(xd)).astype(np.float32)
+		self.carpet_src.data = dict(image = [image], x = [xd[0] - dx / 2], y = [0], dw = [xd[-1] - xd[0] + dx], dh = [n_det])
+		self.carpet_crange.set_auto_range(*finite_range(image))
+		self.carpet_fig.x_range.update(start = xd[0] - dx / 2, end = xd[-1] + dx / 2)
+		self.carpet_fig.y_range.update(start = 0, end = n_det)
+		under = (f", under-resolved, needs {c['n_required']}"
+				 if c["n_required"] > c["n_cell"] and self.n_cell.value == "auto" else "")
+		pos_mm = c["pos"] * 1e3
+		if c["mode"] == "lattice":
+			self.carpet_fig.title.text = (f"Carpet at {c['plane']} — lattice scanned {pos_mm[0]:.3f} … {pos_mm[-1]:.3f} mm "
+										  f"({len(pos_mm)} steps, {c['n_cell']} samples/period{under})")
+		else:
+			steps = "even in z_eff" if c["spacing"] == "z_eff" else "even in z_obj"
+			self.carpet_fig.title.text = (f"Carpet behind the lattice (z_lat = {c['zlat'] * 1e3:.3f} mm) — object scanned "
+										  f"{pos_mm[0]:.3f} … {pos_mm[-1]:.3f} mm, z_eff / z_T = {c['r'][0]:.3g} … {c['r'][-1]:.3g} "
+										  f"({len(pos_mm)} steps {steps}, {c['n_cell']} samples/period{under})")
+		self.carpet_fig.yaxis.axis_label = ("detector pixel" if c["plane"] == "detector"
+											else "detector pixel (back-projected to object)")
+		self.talbot_plane_src.data = dict(x = c["orders"])
+		self.vis_src.data = dict(x = xd, z = pos_mm, v = c["vis"], r = c["r"])
+		self.vis_fig.y_range.update(**dict(zip(("start", "end"), visibility_range(c["vis"]))))
+
+	def _set_x_axis(self, c, z_talbot):
+		"""Ticks, labels and hover of the shared carpet / visibility x axis for the carpet's mode."""
+		talbot = c["mode"] == "object"
+		if talbot and c["spacing"] == "z":
+			args = dict(zl = c["zlat"] * 1e3, zT = z_talbot * 1e3)
+			for model in (self.talbot_ticker, self.talbot_format):
+				model.args = args
+			ticker, formatter = self.talbot_ticker, self.talbot_format
+		else:
+			ticker, formatter = self.basic_ticker, self.basic_format
+		for fig in (self.carpet_fig, self.vis_fig):
+			if fig.xaxis[0].ticker is not ticker:
+				fig.xaxis.ticker = ticker
+		if self.vis_fig.xaxis[0].formatter is not formatter:
+			self.vis_fig.xaxis.formatter = formatter
+		self.vis_fig.xaxis.axis_label = "Talbot fraction  z_eff / z_T" if talbot else "lattice position z_lat [mm]"
+		name = "z_obj" if talbot else "z_lat"
+		self.vis_hover.tooltips = [(name, "@z{0.000} mm"), ("z_eff / z_T", "@r{0.000000}"), ("V", "@v{0.000}")]
 
 	@staticmethod
 	def _stats_html(r):
@@ -653,18 +821,18 @@ class CarpetApp:
 
 	# ================================================================== layout
 	def _layout(self):
-		section = lambda title, *items: pn.Card(*items, title = title, collapsed = True, width = FULL + 20,
-												 stylesheets = [SECTION_CSS], margin = (10, 0, 0, 0))
-		heading = lambda text: pn.pane.Markdown(f"#### {text}", margin = (10, 10, 0, 10))
+		section = lambda title, *items, collapsed = True: pn.Card(*items, title = title, collapsed = collapsed,
+																   width = FULL + 20, stylesheets = [SECTION_CSS],
+																   margin = (10, 0, 0, 0))
 		sidebar = [
 			self.positions,
 			pn.Row(self.zlat_in, self.zobj_in),
 			self.zdet,
-			heading("Carpet"),
-			self.plane,
-			self.carpet_range,
-			pn.Row(self.c_min_in, self.c_max_in),
-			self.n_steps,
+			section("Carpet",
+					self.mode,
+					self.plane, self.lat_interval.view,
+					self.obj_interval.view, self.spacing,
+					self.n_steps, collapsed = False),
 			section("Lattice & beam",
 					self.lattice_type,
 					pn.Row(self.energy, self.source), pn.Row(self.material, self.density),

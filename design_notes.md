@@ -122,10 +122,27 @@ so pinning down the source size matters more than finer sampling.
 
 ### What the carpet is
 
-Following the notebook, the carpet **scans the lattice position** `z_lat` over an interval while the
-object or the detector stays fixed. These are the quantities that can actually be moved in the
-experiment. The transverse axis is in physical units of that plane on its pixel grid. The fan shape
-comes from the magnification `z / z_lat` changing during the scan.
+There are two carpets, chosen by the carpet mode in the app:
+
+- **Move lattice** (as in the notebook): the lattice position `z_lat` is scanned over an interval while
+  the object or the detector stays fixed. This answers "where should the lattice go for this object /
+  detector". The fan shape comes from the magnification `z / z_lat` changing during the scan.
+- **Move object**: the lattice stays fixed and the object plane `z` is scanned
+  (`get_object_carpet`). This is the actual Talbot carpet behind the lattice: each column is the
+  hologram the object plane would see if the object were placed there. Since `z_eff = z_lat (z − z_lat)/z`
+  rises monotonically from 0 towards `z_lat`, the carpet covers at most `z_eff / z_T < z_lat / z_T`.
+  The part of the interval in front of the lattice is clipped.
+
+Both use the same transverse axis: detector pixels, back-projected to the object plane where that applies
+(the images below use the same axis). The pixel at a plane `z` is `p · z / z_det`, so in lattice
+coordinates it is `p · z_lat / z_det`, which depends only on the lattice position. Scanning the lattice
+therefore gives a fan, and scanning the object gives a **rectangle**: the fringes and the
+back-projected pixel grow together, so the period in pixels stays constant. Both carpets share one
+code path (`_carpet_rows`); the plane distance is simply passed per column.
+
+The object scan has two step spacings: **even in `z_eff`** (the textbook carpet with a linear Talbot
+axis, many steps right behind the lattice and few far away) and **even in `z_obj`** (even in the
+position that is actually moved; most of the structure is squeezed into the first millimetres).
 
 ### Validation
 
@@ -188,9 +205,15 @@ reloads the page with `?theme=…`.
   150 mm).
 - **One slider with two handles** for lattice and object (start ≤ end matches the physical ordering),
   with exact mm fields synced in both directions.
-- **The carpet interval is a second slider** on the same scale. Panel has no slider with four handles.
-  The beamline strip above the plots shows source, lattice, object, detector and the shaded interval
-  together.
+- **The carpet has its own section** with a mode switch: *No carpet* (the default: neither carpet nor
+  visibility is shown), *Move lattice* and *Move object*. Each scan has its own interval slider on the same
+  log scale (Panel has no slider with four handles) with its own URL keys, so switching modes keeps
+  both. The lattice interval is blue, the object interval orange, matching their colours elsewhere.
+- **Beamline strip.** It shows source, lattice, object and detector. In a carpet mode, the scanned
+  element has **no line**; instead its interval is shaded in its colour, with its label in the middle.
+  At the first presentation, seeing the lattice at one fixed position while the carpet scanned it was
+  found distracting. The images below still need one position: it is marked by the dashed line and the
+  dot in the carpet and visibility plot.
 - **URL state.** The main inputs are mirrored into the query string, so the theme reload and shared
   links keep the setup.
 - **Sidebar alignment.** Panel widgets have a 10 px horizontal margin, so a full-width field is
@@ -204,9 +227,10 @@ reloads the page with `?theme=…`.
 - Raw Bokeh models must only change while the session's document lock is held. Updates from the worker
   therefore go through `doc.add_next_tick_callback` (see `_ui`). Changing them directly raised
   `_pending_writes should be non-None` errors.
-- Only what changed is recomputed. Moving the lattice updates the images (~0.2 s) and only moves the
-  carpet marker. Moving the object recomputes the object-plane carpet. The detector-plane carpet does
-  not depend on either.
+- Only what changed is recomputed. In *Move lattice*, moving the lattice updates the images (~0.2 s) and
+  only moves the carpet marker; moving the object recomputes the object-plane carpet; the detector-plane
+  carpet depends on neither. In *Move object* it is the other way round: moving the lattice recomputes the
+  carpet, moving the object only moves the marker. With *No carpet* no carpet is computed at all.
 - The busy state is shown only as an overlay on the carpet (~1 s). Image updates are near-instant and
   need no indicator.
 
@@ -215,18 +239,29 @@ reloads the page with `?theme=…`.
 - **Carpet and visibility share one `gridplot`**: same x range, one toolbar, aligned frames. The
   visibility plot carries a transparent copy of the carpet's colour bar so both frames have the same width.
 - The visibility y-axis zooms to the data (rounded to 0.05) so small differences stay visible.
-- **Talbot axis.** The shared x axis is labelled in `z_eff / z_T` (`z_T = 2g²/λ`) of the carpet plane
-  instead of mm. The data coordinate stays `z_lat` in mm, and the hover gives both. A `CustomJSTicker`
-  places ticks at round Talbot fractions in the visible range, so zooming keeps working. Because
-  `z_eff = z_lat (z − z_lat)/z` is symmetric about `z/2`, a value can appear twice. In the default
-  geometry the carpet covers only `z_eff/z_T` ≈ 0.0025–0.018, so mm labels said little about where the
-  structure comes from.
-- **Talbot orders** (`z_eff = m · z_T/2`, two lattice positions per order, `talbot_positions()`):
-  - in the beamline strip, thin orange lines for whole orders (`z_T`, `2 z_T`, …) of the object plane
-    only, without labels (they were cut off); hover gives order and position. Detector orders cluttered
-    the strip and mostly lie behind the object.
-  - in the carpet (white) and visibility plot (grey), for the carpet plane, only where they fall into
-    the interval.
+- **x axis per mode.**
+  - *Move lattice*: the lattice position `z_lat` in mm, i.e. the stage position that is actually set.
+    (It used to be labelled in `z_eff / z_T`. Because `z_eff` is symmetric about `z/2`, the same value
+    could appear twice, and the axis did not show where the lattice actually was.) The hover still gives
+    `z_eff / z_T`.
+  - *Move object*, even in `z_eff`: the data coordinate is `z_eff / z_T` itself, a plain linear axis.
+  - *Move object*, even in `z_obj`: the data coordinate is `z_obj` in mm (the image glyph needs even
+    steps in its data coordinate), labelled in `z_eff / z_T` by a `CustomJSTicker`. The map is monotonic,
+    `z = z_lat² / (z_lat − r z_T)`. Round values crowd right behind the lattice and spread out far from
+    it, so ticks are added level by level (coarse to fine round steps) and kept only if they are at least
+    1/12 of the visible range from the others. They are computed for the visible range, so zooming keeps
+    working.
+
+  The hover gives the scanned position in mm and `z_eff / z_T` in every mode.
+- **Talbot orders** (`z_eff = m · z_T/2`):
+  - for a lattice scan, two lattice positions per order (`talbot_positions()`); for an object scan,
+    one object position per order, `z = z_lat² / (z_lat − m z_T/2)`, reachable only if
+    `m z_T/2 < z_lat` (`talbot_object_positions()`).
+  - in the beamline strip, thin orange lines for whole orders (`z_T`, `2 z_T`, …), without labels
+    (they were cut off); hover gives order and position. Without a carpet and in *Move lattice* these are
+    the lattice positions for the object plane (detector orders cluttered the strip and mostly lie behind
+    the object); in *Move object* they are the object positions behind the fixed lattice.
+  - in the carpet (white) and visibility plot (grey), only where they fall into the interval.
 
   At the object (150 mm) no order is reachable (`max z_eff/z_T = 0.023`); at the detector only `z_T/2`,
   at 0.996 m and 4.235 m. There the visibility drops to ≈ 0.03. This is physical, not an artefact: the

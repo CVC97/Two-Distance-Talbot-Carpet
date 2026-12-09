@@ -66,10 +66,10 @@ class TwoDistanceCarpet:
 	PLANES = ("object", "detector")
 
 	def __init__(self, energy = 10, pixel_size = 3.76e-6, z_det = 5.2, binning = 1,
-				 z_lat = None, z_obj = None,
-				 period = 10e-6, duty_cycle = 1.0 / 3, thickness = 8.5e-6,
-				 material = "Si", density = 2.33,
-				 source_size = 0.0, inverse = False, n_cell = "auto", device = None):
+			z_lat = None, z_obj = None,
+			period = 10e-6, duty_cycle = 1.0 / 3, thickness = 8.5e-6,
+			material = "Si", density = 2.33,
+			source_size = 0.0, inverse = False, n_cell = "auto", device = None):
 		# xray parameters
 		self.eph = energy								# photon energy [keV]
 
@@ -210,10 +210,11 @@ class TwoDistanceCarpet:
 
 
 	# ------------------------------------------------------------------ resolution / sampling
-	def _blur_widths(self, plane, zlats):
+	def _blur_widths(self, plane, zlats, z = None):
 		"""
 		Resolution limits in lattice coordinates for each lattice position:
-		pixel width (box) and source-blur FWHM (Gaussian).
+		pixel width (box) and source-blur FWHM (Gaussian). `z` is the distance of
+		the plane (default: that of `plane`); an array broadcasts against zlats.
 
 		The ideal sharp-edged lattice produces arbitrarily fine Fresnel fringes, so
 		without a resolution limit the (min/max) visibility is not well defined.
@@ -221,7 +222,7 @@ class TwoDistanceCarpet:
 		pixel back-projected onto the object (pixel_blur_at_object = True), i.e.
 		"the object plane as resolved by the detector".
 		"""
-		z = self._plane_distance(plane)
+		z = self._plane_distance(plane) if z is None else z
 		zlats = np.asarray(zlats, dtype = float)
 		use_pixel = plane == "detector" or self.pixel_blur_at_object
 		# physical (unbinned) pixel: binning only reduces the number of simulated pixels
@@ -229,7 +230,7 @@ class TwoDistanceCarpet:
 		fwhm_source = self.source_size * np.clip(z - zlats, 0, None) / z
 		return w_pixel, fwhm_source
 
-	def required_cell_sampling(self, plane, zlats = None):
+	def required_cell_sampling(self, plane, zlats = None, z = None):
 		"""
 		Samples per lattice period the resolution asks for: at least 2 per
 		resolution element (so the box filter's first zero is inside the band),
@@ -239,25 +240,28 @@ class TwoDistanceCarpet:
 		field still contains the sharp lattice edges, and squaring an
 		under-sampled field folds high frequencies back (error ~ 1/n).
 		"""
-		zlats = np.atleast_1d(self.zlat if zlats is None else zlats)
+		zlats = np.atleast_1d(self.zlat if zlats is None else zlats).astype(float)
+		if z is not None:
+			zlats, z = np.broadcast_arrays(zlats, np.asarray(z, dtype = float))
+			z = z[zlats > 0]
 		zlats = zlats[zlats > 0]
 		if zlats.size == 0:
 			return self.n_cell_min
-		w_pixel, fwhm_source = self._blur_widths(plane, zlats)
+		w_pixel, fwhm_source = self._blur_widths(plane, zlats, z)
 		res = np.maximum(w_pixel, fwhm_source)					# resolution element per position
 		if not np.any(res > 0):
 			return self.n_cell_max
 		n = 2 ** int(np.ceil(np.log2(self.oversampling * self.g / np.min(res[res > 0]))))
 		return int(max(n, self.n_cell_min))
 
-	def cell_sampling(self, plane, zlats = None):
+	def cell_sampling(self, plane, zlats = None, z = None):
 		"""
 		Samples per lattice period used: required_cell_sampling clipped to
 		n_cell_max. A fixed integer self.n_cell overrides this.
 		"""
 		if self.n_cell != "auto":
 			return int(self.n_cell)
-		return min(self.required_cell_sampling(plane, zlats), self.n_cell_max)
+		return min(self.required_cell_sampling(plane, zlats, z), self.n_cell_max)
 
 
 	# ------------------------------------------------------------------ unit-cell physics
@@ -294,25 +298,28 @@ class TwoDistanceCarpet:
 		dx = self.g / n
 		return np.clip((self.b - np.arange(n) * dx) / dx, 0, 1)
 
-	def _cell_factors(self, plane, zlats, n):
+	def _cell_factors(self, plane, zlats, n, z = None):
 		"""
 		Separable factors of the (blurred) intensity of one lattice period as seen at
 		`plane`:  I(x, y) = sum_k L[:, k](x) * R[:, k](y).
+
+		`z` is the distance of the plane (default: that of `plane`); an array gives
+		one plane distance per lattice position (object scan).
 
 		Returns L, R of shape (nz, 4, n) and the valid mask (nz,). Rows for invalid
 		positions (zlat <= 0 or zlat >= plane distance) are NaN.
 		"""
 		zlats = np.atleast_1d(np.asarray(zlats, dtype = float))
-		z = self._plane_distance(plane)
+		z = np.broadcast_to(np.asarray(self._plane_distance(plane) if z is None else z, dtype = float), zlats.shape)
 		L = np.full((len(zlats), 4, n), np.nan)
 		R = np.full((len(zlats), 4, n), np.nan)
 		valid = (zlats > 0) & (zlats < z)
 		if not valid.any():
 			return L, R, valid
-		zl = zlats[valid]
+		zl, z = zlats[valid], z[valid]
 		z_eff = np.maximum(zl * (z - zl) / z, 1e-12)
 		F = (self.g / n)**2 / (self.lam * z_eff)
-		w_pixel, fwhm_source = self._blur_widths(plane, zl)
+		w_pixel, fwhm_source = self._blur_widths(plane, zl, z)
 
 		# filter in lattice coordinates: box (pixel) x Gaussian (source), per distance
 		f = np.fft.fftfreq(n, d = self.g / n)
@@ -433,23 +440,83 @@ class TwoDistanceCarpet:
 			n_steps = max(int(round((zlat_max - zlat_min) / self.zstep_carpet)), 2)
 		zlats = np.linspace(zlat_min, zlat_max, n_steps)
 		z = self._plane_distance(plane)
-		p_plane = self.pxy * z / self.zdet
-		x = (np.arange(nx) - nx // 2) * p_plane
+		x = (np.arange(nx) - nx // 2) * self.pxy * z / self.zdet
+		carpet, visibility = self._carpet_rows(plane, zlats, np.full_like(zlats, z), nx)
+		return zlats, x, carpet, visibility
 
-		n = self.cell_sampling(plane, zlats[(zlats > 0) & (zlats < z)])
+	def get_object_carpet(self, interval, nx = 1024, n_steps = None, spacing = "z_eff"):
+		"""
+		Talbot carpet behind the fixed lattice: the object plane is scanned over
+		`interval` = (z_min, z_max) while the lattice stays at self.zlat. Each column
+		is what the object plane would see (back-projected detector pixels) if the
+		object were placed there.
+
+		The part of the interval in front of the lattice is clipped. `spacing`
+		chooses equal steps in z_eff ("z_eff", the textbook carpet) or in the
+		object position ("z"). If the scan starts at the lattice itself, the first
+		sample is half a step behind it (z_eff = 0 is the lattice plane).
+
+		The pattern and the back-projected pixel both scale with z, so the carpet
+		is rectangular: its row axis is the same in every column.
+
+		Returns
+		-------
+		zs : (n_steps,) object positions
+		u : (nx,) pixel positions in lattice coordinates [m] (the same for every
+			column; multiply by z / zlat for the position at an object plane z)
+		carpet : (n_steps, nx) intensity profile through a gap
+		visibility : (n_steps,)
+		"""
+		zl = self.zlat
+		z_min, z_max = interval
+		if not z_max > zl:
+			raise ValueError("object interval lies in front of the lattice")
+		if n_steps is None:
+			n_steps = max(int(round((z_max - max(z_min, zl)) / self.zstep_carpet)), 2)
+		clipped = z_min <= zl
+		if spacing == "z_eff":
+			lo, hi = (0.0 if clipped else zl * (z_min - zl) / z_min), zl * (z_max - zl) / z_max
+			e = self._scan_grid(lo, hi, n_steps, clipped)
+			zs = zl * zl / (zl - e)
+		elif spacing == "z":
+			zs = self._scan_grid(max(z_min, zl), z_max, n_steps, clipped)
+		else:
+			raise ValueError(f"spacing must be 'z_eff' or 'z', got {spacing!r}")
+		carpet, visibility = self._carpet_rows("object", np.full_like(zs, zl), zs, nx)
+		return zs, (np.arange(nx) - nx // 2) * self.pxy * zl / self.zdet, carpet, visibility
+
+	@staticmethod
+	def _scan_grid(lo, hi, n, half_step):
+		"""n equal steps from lo to hi; with half_step the grid starts half a step after lo."""
+		if not half_step:
+			return np.linspace(lo, hi, n)
+		step = (hi - lo) / (n - 0.5)
+		return lo + (np.arange(n) + 0.5) * step
+
+	def _carpet_rows(self, plane, zlats, zs, nx):
+		"""
+		Profiles through a gap on the pixel grid of each (lattice, plane) pair and their visibility.
+
+		The pixel grid at a plane z is the (back-projected) detector pixel pxy z / zdet,
+		so in lattice coordinates it is pxy zlat / zdet: it depends only on the lattice
+		position (fan for a lattice scan, rectangle for an object scan).
+		"""
+		valid = (zlats > 0) & (zlats < zs)
+		n = self.cell_sampling(plane, zlats[valid], zs[valid])
 		u_cell = self._cell_axis(n)
-		carpet = np.full((n_steps, nx), np.nan)
-		visibility = np.full(n_steps, np.nan)
+		i_px = np.arange(nx) - nx // 2
+		carpet = np.full((len(zlats), nx), np.nan)
+		visibility = np.full(len(zlats), np.nan)
 		chunk = max(1, int(4e6 // n))							# ~ a few hundred MB per chunk
-		for s in range(0, n_steps, chunk):
-			zl = zlats[s:s + chunk]
-			L, R, _ = self._cell_factors(plane, zl, n)
+		for s in range(0, len(zlats), chunk):
+			zl, z = zlats[s:s + chunk], zs[s:s + chunk]
+			L, R, _ = self._cell_factors(plane, zl, n, z)
 			P = self._cut(L, R, n)
 			visibility[s:s + chunk] = self._visibility_from_profile(P)
 			for i, (zl_i, P_i) in enumerate(zip(zl, P)):
 				if np.isfinite(P_i[0]):
-					carpet[s + i] = np.interp(x * zl_i / z, u_cell, P_i, period = self.g)
-		return zlats, x, carpet, visibility
+					carpet[s + i] = np.interp(i_px * self.pxy * zl_i / self.zdet, u_cell, P_i, period = self.g)
+		return carpet, visibility
 
 	def get_carpet_at_object(self, interval, nx = 1024):
 		return self.get_carpet(interval, "object", nx)[2]
@@ -462,6 +529,21 @@ class TwoDistanceCarpet:
 		z = self._plane_distance(plane)
 		zlats = np.asarray(zlats, dtype = float)
 		return zlats * (z - zlats) / z / self.z_talbot
+
+	def talbot_fraction_object(self, zs):
+		"""z_eff / z_T for object positions zs behind the fixed lattice (rises from 0 towards zlat / z_T)."""
+		zs = np.asarray(zs, dtype = float)
+		return self.zlat * (zs - self.zlat) / zs / self.z_talbot
+
+	def talbot_object_positions(self, max_order = 50):
+		"""
+		Object positions behind the fixed lattice where z_eff = m z_T / 2
+		(m = 1, 2, ...): z = zlat² / (zlat - m z_T / 2). Only orders with
+		m z_T / 2 < zlat are reachable at all. Returns a list of (m, z).
+		"""
+		half = self.z_talbot / 2
+		return [(m, self.zlat**2 / (self.zlat - m * half))
+				for m in range(1, max_order + 1) if m * half < self.zlat]
 
 	def talbot_positions(self, plane, max_order = 50):
 		"""
