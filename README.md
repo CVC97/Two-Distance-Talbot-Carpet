@@ -12,6 +12,7 @@ source (0) ──── lattice (z_lat) ──── object (z_obj) ────
 - `app.py`: interactive front-end (Panel / Bokeh), runs locally and in the browser
 - `refractive_index_table.json`: tabulated refractive indices of common materials for the browser
   version, built by `make_refractive_index_table.py` (needs xraylib)
+- `favicon.svg`: the browser tab icon (a mesh lattice)
 - `build_web.sh`: builds the browser version; `.github/workflows/pages.yml` publishes it on GitHub Pages
 - `carpet.ipynb`: notebook for exploration
 - `design_notes.md`: the reasoning behind the model and the UI

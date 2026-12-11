@@ -20,6 +20,7 @@ and shows a note that the local version is faster.
 import asyncio
 import math
 import sys
+from pathlib import Path
 
 import numpy as np
 import panel as pn
@@ -34,6 +35,8 @@ from carpet import HAVE_XRAYLIB, TwoDistanceCarpet, refractive_index_table, tabl
 pn.extension(notifications = True)
 
 WEB = sys.platform == "emscripten"				# running in the browser (Pyodide)
+# browser tab icon; Panel embeds the file in the page (in the browser it is shipped via build_web.sh)
+FAVICON = str(Path(globals().get("__file__", "app.py")).with_name("favicon.svg"))
 REPO_URL = "https://github.com/CVC97/Two-Distance-Talbot-Carpet"
 WEB_NOTE = f"""**Browser version.** Everything runs locally in your browser (CPU only, nothing is uploaded),
 so it is slower, limited to smaller grids and the first load takes a while. Materials are tabulated in
@@ -118,6 +121,13 @@ select:not([multiple]).bk-input, select:not([size]).bk-input {
 # small inputs (colour range): tighter padding and font
 COMPACT_CSS = """
 .bk-input { padding: 2px 6px; font-size: 12px; height: 26px; }
+"""
+
+# close icon of the browser note: just the glyph, no button look
+CLOSE_CSS = """
+.bk-btn { padding: 0; background: transparent; border: none; box-shadow: none; font-size: 13px; line-height: 1;
+		  color: inherit; opacity: 0.6; }
+.bk-btn:hover { opacity: 1; background: transparent; }
 """
 
 # collapsible sections: flat, divider line, no button look
@@ -267,6 +277,23 @@ class LogInterval:
 		self._syncing = True
 		self.slider.value = (math.log10(min(lo, hi) * 1e-3), math.log10(max(lo, hi) * 1e-3))
 		self._syncing = False
+
+
+def web_note(visible):
+	"""
+	Note on the browser version with a small close icon in its top right corner. Always created and
+	only shown in the browser: `panel convert` pre-renders the page outside the browser, and the
+	browser version must have the same top-level elements (an extra one fails with "could not find
+	undefined HTML tag").
+	"""
+	note = pn.pane.Alert(WEB_NOTE, alert_type = "info", sizing_mode = "stretch_width", margin = (0, 10, 10, 10),
+						 styles = {"font-size": "12px", "padding-right": "28px"})
+	close = pn.widgets.Button(name = "✕", description = "Hide this note", button_type = "light", width = 22, height = 22,
+							  margin = 0, stylesheets = [CLOSE_CSS],
+							  styles = {"position": "absolute", "top": "6px", "right": "16px", "z-index": "1"})
+	box = pn.Column(note, close, width = FULL + 20, margin = 0, visible = visible, styles = {"position": "relative"})
+	close.js_on_click(args = dict(box = box), code = "box.visible = false")		# no round trip to Python
+	return box
 
 
 class CarpetApp:
@@ -851,17 +878,8 @@ class CarpetApp:
 		section = lambda title, *items, collapsed = True: pn.Card(*items, title = title, collapsed = collapsed,
 																   width = FULL + 20, stylesheets = [SECTION_CSS],
 																   margin = (10, 0, 0, 0))
-		# note on the browser version. Always created and only shown in the browser: `panel convert`
-		# pre-renders the page outside the browser, and the browser version must have the same
-		# top-level elements (an extra one fails with "could not find undefined HTML tag").
-		note = pn.pane.Alert(WEB_NOTE, alert_type = "info", sizing_mode = "stretch_width", margin = (0, 10, 10, 10),
-							 styles = {"font-size": "12px"})
-		close = pn.widgets.Button(name = "Hide this note", button_type = "light", button_style = "outline",
-								  width = FULL, height = 28, margin = (0, 10, 10, 10))
-		note_box = pn.Column(note, close, width = FULL + 20, margin = 0, visible = WEB)
-		close.js_on_click(args = dict(box = note_box), code = "box.visible = false")	# no round trip to Python
 		sidebar = [
-			note_box,
+			web_note(visible = WEB),
 			self.positions,
 			pn.Row(self.zlat_in, self.zobj_in),
 			self.zdet,
@@ -886,7 +904,8 @@ class CarpetApp:
 		]
 		return pn.template.VanillaTemplate(
 			title = "Two-Distance Talbot Carpet", sidebar = sidebar, main = main,
-			header_background = C_ACCENT, sidebar_width = SIDEBAR_WIDTH, busy_indicator = None, theme = "dark")
+			header_background = C_ACCENT, sidebar_width = SIDEBAR_WIDTH, busy_indicator = None, theme = "dark",
+			favicon = FAVICON)
 
 
 def create_app():

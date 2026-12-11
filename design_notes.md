@@ -318,7 +318,8 @@ What differs in the browser (`WEB = sys.platform == "emscripten"` in `app.py`):
   directly (there is no server session, so no next-tick callbacks).
 - **Smaller limits:** up to 4096 binned pixels and 16384 samples per period, no device choice.
 - **A note** at the top of the sidebar says that the local version is faster (GPU, larger grids, any
-  material) and links to the README. It can be hidden.
+  material) and links to the README. A small × in its corner hides it (in the browser, without a
+  round trip to Python).
 
 Two pitfalls found while testing in Firefox:
 

@@ -12,7 +12,7 @@ PANEL="${PANEL:-panel}"
 
 rm -rf "$OUT"
 "$PANEL" convert app.py --to pyodide-worker --out "$OUT" \
-	--resources carpet.py refractive_index_table.json --requirements numpy
+	--resources carpet.py refractive_index_table.json favicon.svg --requirements numpy
 mv "$OUT/app.html" "$OUT/index.html"
 touch "$OUT/.nojekyll"
 echo "built $OUT/  (test: python -m http.server -d $OUT 8000)"
