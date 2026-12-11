@@ -1,15 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <!-- black square with a transparent cross-hatch ("#" with vertical and horizontal bars), i.e. a mesh lattice -->
-  <defs>
-    <mask id="cut">
-      <rect width="32" height="32" fill="#ffffff"/>
-      <g fill="#000000">
-        <rect x="9" y="4" width="4" height="24"/>
-        <rect x="19" y="4" width="4" height="24"/>
-        <rect x="4" y="9" width="24" height="4"/>
-        <rect x="4" y="19" width="24" height="4"/>
-      </g>
-    </mask>
-  </defs>
-  <rect width="32" height="32" fill="#000000" mask="url(#cut)"/>
+  <!-- black square with a white cross-hatch ("#" with vertical and horizontal bars), i.e. a mesh lattice -->
+  <rect width="32" height="32" fill="#000000"/>
+  <g fill="#ffffff">
+    <rect x="9" y="4" width="4" height="24"/>
+    <rect x="19" y="4" width="4" height="24"/>
+    <rect x="4" y="9" width="24" height="4"/>
+    <rect x="4" y="19" width="24" height="4"/>
+  </g>
 </svg>
