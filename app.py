@@ -9,12 +9,17 @@ or
 Positions are measured from the X-ray source (0). The position sliders use a
 logarithmic scale so that millimetres near the source and metres near the
 detector are both reachable; the input fields below each slider take exact
-values. The main inputs are mirrored into the URL, so a reload (e.g. the
-light/dark toggle) or a shared link restores the same setup.
+values. The main inputs are mirrored into the URL, so a reload or a shared
+link restores the same setup.
+
+The same file runs in the browser (Pyodide, see build_web.sh): there it computes
+without threads, uses NumPy on the CPU and the tabulated refractive indices,
+and shows a note that the local version is faster.
 """
 
 import asyncio
 import math
+import sys
 
 import numpy as np
 import panel as pn
@@ -24,9 +29,16 @@ from bokeh.models import (BasicTicker, BasicTickFormatter, BoxAnnotation, ColorB
 from bokeh.palettes import Greys256, Inferno256
 from bokeh.plotting import figure
 
-from carpet import TwoDistanceCarpet
+from carpet import HAVE_XRAYLIB, TwoDistanceCarpet, refractive_index_table, table_energy
 
 pn.extension(notifications = True)
+
+WEB = sys.platform == "emscripten"				# running in the browser (Pyodide)
+REPO_URL = "https://github.com/CVC97/Two-Distance-Talbot-Carpet"
+WEB_NOTE = f"""**Browser version.** Everything runs locally in your browser (CPU only, nothing is uploaded),
+so it is slower, limited to smaller grids and the first load takes a while. Materials are tabulated in
+0.5 keV steps. For full speed and resolution (GPU, xraylib), run it on your machine:
+see the [README]({REPO_URL}#run-locally)."""
 
 # defaults: current setup from carpet.ipynb
 DEFAULTS = dict(zdet = 5.23167, zlat_mm = 9.071, zobj_mm = 150.0, zmin_mm = 1.0,
@@ -97,10 +109,10 @@ SPIN_CSS = """
 .bk-input-group > .bk-spin-wrapper > .bk-spin-btn:hover:before { opacity: 1; }
 """
 
-# dropdown caret of selects: Bokeh draws it as a black SVG; use a theme-dependent colour instead
+# dropdown caret of selects: Bokeh draws it as a black SVG, invisible on the dark theme
 SELECT_CSS = """
 select:not([multiple]).bk-input, select:not([size]).bk-input {
-	background-image: url('data:image/svg+xml;utf8,<svg version="1.1" viewBox="0 0 25 20" xmlns="http://www.w3.org/2000/svg"><path d="M 0,0 25,0 12.5,20 Z" fill="%(fill)s" /></svg>'); }
+	background-image: url('data:image/svg+xml;utf8,<svg version="1.1" viewBox="0 0 25 20" xmlns="http://www.w3.org/2000/svg"><path d="M 0,0 25,0 12.5,20 Z" fill="%23d0d0d0" /></svg>'); }
 """
 
 # small inputs (colour range): tighter padding and font
@@ -116,20 +128,6 @@ SECTION_CSS = """
 .card-header:hover { box-shadow: none; opacity: 0.7; }
 .card-title { font-size: 1.0em; font-weight: 600; letter-spacing: 0.02em; }
 .card-button { opacity: 0.6; }
-"""
-
-# light/dark toggle: reloads with ?theme=..., the URL keeps the current inputs
-SUN = ('<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
-	   'stroke-linecap="round"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4'
-	   'M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>')
-MOON = ('<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
-		'stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>')
-THEME_TOGGLE = """
-<button title="Switch to {target} mode" style="background:none;border:none;color:white;cursor:pointer;padding:6px;
-		display:flex;align-items:center;opacity:0.9"
-		onclick="const u = new window.URL(window.location.href); u.searchParams.set('theme', '{target_key}'); window.location.href = u.toString();">
-	{icon}
-</button>
 """
 
 
@@ -276,8 +274,9 @@ class CarpetApp:
 		self._dirty = set()
 		self._running = False
 		self._syncing = False
-		self._doc = pn.state.curdoc
-		self._dark = (pn.state.session_args.get("theme", [b""])[0].decode() == "dark") if pn.state.curdoc else False
+		# served: model changes from the worker go through the document's next-tick callbacks;
+		# in the browser there is no server session (and no lock), so they are applied directly
+		self._doc = None if WEB else pn.state.curdoc
 		self._build_widgets()
 		self._build_figures()
 		self._wire()
@@ -293,9 +292,8 @@ class CarpetApp:
 		d = DEFAULTS
 		lo, hi = math.log10(d["zmin_mm"] * 1e-3), math.log10(d["zdet"])
 		fmt = lambda: CustomJSTickFormatter(code = LOG_SLIDER_FORMAT)
-		select_css = SELECT_CSS % dict(fill = "%23d0d0d0" if self._dark else "%23555555")
-		full = dict(width = FULL, stylesheets = [SPIN_CSS, select_css])
-		half = dict(width = HALF, stylesheets = [SPIN_CSS, select_css])
+		full = dict(width = FULL, stylesheets = [SPIN_CSS, SELECT_CSS])
+		half = dict(width = HALF, stylesheets = [SPIN_CSS, SELECT_CSS])
 
 		# geometry
 		self.zdet = pn.widgets.FloatInput(name = "Detector distance [m]", value = d["zdet"], start = 0.01, step = 0.01, **full)
@@ -328,9 +326,17 @@ class CarpetApp:
 														button_type = "primary", button_style = "outline", width = FULL,
 														description = "Mesh: lines of material, square holes. "
 																	  "Inverse: the stripes are cut out of the plate, material squares remain.")
-		self.energy = pn.widgets.FloatInput(name = "Energy [keV]", value = 10.0, start = 1, step = 0.5, **half)
 		self.source = pn.widgets.FloatInput(name = "Source FWHM [µm]", value = 0.0, start = 0, step = 0.5, **half)
-		self.material = pn.widgets.TextInput(name = "Material (xraylib)", value = "Si", **half)
+		if HAVE_XRAYLIB:
+			self.energy = pn.widgets.FloatInput(name = "Energy [keV]", value = 10.0, start = 1, step = 0.5, **half)
+			self.material = pn.widgets.TextInput(name = "Material (xraylib)", value = "Si", **half)
+		else:
+			# tabulated materials on a 0.5 keV grid (see make_refractive_index_table.py): the energy snaps to it
+			table = refractive_index_table()
+			E = table["energies_keV"]
+			self.energy = pn.widgets.FloatInput(name = "Energy [keV] (0.5 steps)", value = 10.0, start = E[0], end = E[-1],
+												step = 0.5, **half)
+			self.material = pn.widgets.Select(name = "Material", options = list(table["materials"]), value = "Si", **half)
 		self.density = pn.widgets.FloatInput(name = "Density [g/cm³]", value = 2.33, start = 0.01, step = 0.01, **half)
 		self.period = pn.widgets.FloatInput(name = "Period g [µm]", value = 10.0, start = 0.01, step = 0.5, **half)
 		self.duty = pn.widgets.FloatInput(name = "Duty cycle (stripe / g)", value = round(1 / 3, 4), start = 0.0, end = 1.0, step = 0.01, **half)
@@ -339,9 +345,14 @@ class CarpetApp:
 		# detector & numerics
 		self.pixel = pn.widgets.FloatInput(name = "Pixel size [µm]", value = 3.76, start = 0.01, step = 0.01, **half)
 		self.binning = pn.widgets.IntInput(name = "Binning", value = d["binning"], start = 1, step = 1, **half)
-		self.nx = pn.widgets.Select(name = "Binned pixels (nx)", options = [256, 512, 1024, 2048, 4096, 8192], value = d["nx"], **half)
-		self.n_cell = pn.widgets.Select(name = "Samples / period", options = ["auto", 2048, 4096, 8192, 16384, 32768], value = "auto", **half)
-		self.device = pn.widgets.Select(name = "Device", options = ["auto", "cuda", "cpu"], value = "auto", **half)
+		# the browser has less memory and no GPU: smaller limits, no device choice
+		nx_options = [256, 512, 1024, 2048, 4096] + ([] if WEB else [8192])
+		cell_options = ["auto", 2048, 4096, 8192, 16384] + ([] if WEB else [32768])
+		self.nx = pn.widgets.Select(name = "Binned pixels (nx)", options = nx_options, value = d["nx"], **half)
+		self.n_cell = pn.widgets.Select(name = "Samples / period", options = cell_options, value = "auto", **half)
+		self.device = pn.widgets.Select(name = "Device", options = ["auto", "cuda", "cpu"], value = "auto", visible = not WEB, **half)
+		if WEB:
+			self.n_steps.end = 1000
 
 
 	# ================================================================== figures
@@ -467,6 +478,18 @@ class CarpetApp:
 
 		for w in (self.energy, self.period):
 			w.param.watch(lambda e: self._update_markers(), "value")
+		if not HAVE_XRAYLIB:
+			self.energy.param.watch(self._snap_energy, "value")
+			self.material.param.watch(self._on_table_material, "value")
+
+	def _snap_energy(self, event):
+		"""Tabulated refractive indices: the energy is always the closest table energy."""
+		if event.new is not None and table_energy(event.new) != event.new:
+			self.energy.value = table_energy(event.new)
+
+	def _on_table_material(self, event):
+		"""Picking a tabulated material sets its nominal density (still editable)."""
+		self.density.value = refractive_index_table()["materials"][event.new]["density"]
 
 	def _sync_url(self):
 		"""Mirror the main inputs into the URL query (restored on reload / shared links)."""
@@ -705,7 +728,11 @@ class CarpetApp:
 				args = (self._model(), what, mode, self._plane_key(), self.nx.value, interval, self.n_steps.value,
 						self._spacing())
 				try:
-					result = await asyncio.to_thread(self._compute, *args)
+					if WEB:							# no threads in Pyodide; the app already runs in a web worker
+						await asyncio.sleep(0)
+						result = self._compute(*args)
+					else:
+						result = await asyncio.to_thread(self._compute, *args)
 				except Exception as exc:			# bad material, impossible geometry, ...
 					await self._ui(lambda: self._show_error(exc))
 					continue
@@ -824,7 +851,17 @@ class CarpetApp:
 		section = lambda title, *items, collapsed = True: pn.Card(*items, title = title, collapsed = collapsed,
 																   width = FULL + 20, stylesheets = [SECTION_CSS],
 																   margin = (10, 0, 0, 0))
+		# note on the browser version. Always created and only shown in the browser: `panel convert`
+		# pre-renders the page outside the browser, and the browser version must have the same
+		# top-level elements (an extra one fails with "could not find undefined HTML tag").
+		note = pn.pane.Alert(WEB_NOTE, alert_type = "info", sizing_mode = "stretch_width", margin = (0, 10, 10, 10),
+							 styles = {"font-size": "12px"})
+		close = pn.widgets.Button(name = "Hide this note", button_type = "light", button_style = "outline",
+								  width = FULL, height = 28, margin = (0, 10, 10, 10))
+		note_box = pn.Column(note, close, width = FULL + 20, margin = 0, visible = WEB)
+		close.js_on_click(args = dict(box = note_box), code = "box.visible = false")	# no round trip to Python
 		sidebar = [
+			note_box,
 			self.positions,
 			pn.Row(self.zlat_in, self.zobj_in),
 			self.zdet,
@@ -847,21 +884,16 @@ class CarpetApp:
 			pn.FlexBox(*[pn.Column(self.img[p]["crange"].view, pn.pane.Bokeh(self.img[p]["fig"]))
 						 for p in ("object", "detector")], self.stats),
 		]
-		target, target_key, icon = ("light", "default", SUN) if self._dark else ("dark", "dark", MOON)
-		toggle = pn.pane.HTML(THEME_TOGGLE.format(target = target, target_key = target_key, icon = icon),
-							  margin = (0, 10), align = "center")
 		return pn.template.VanillaTemplate(
 			title = "Two-Distance Talbot Carpet", sidebar = sidebar, main = main,
-			header = [pn.HSpacer(), toggle], header_background = C_ACCENT,
-			sidebar_width = SIDEBAR_WIDTH, busy_indicator = None,
-			theme = "dark" if self._dark else "default")
+			header_background = C_ACCENT, sidebar_width = SIDEBAR_WIDTH, busy_indicator = None, theme = "dark")
 
 
 def create_app():
 	return CarpetApp().template
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and not WEB:			# in the browser the script also runs as __main__
 	pn.serve(create_app, show = True, title = "Two-Distance Talbot Carpet")
 else:
 	create_app().servable()

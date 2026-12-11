@@ -182,7 +182,9 @@ Physically this means a bright fringe on the vacuum side of an edge and a dark o
   back from the GPU.
 - **Display images** at large `nx` (up to 8192 binned pixels = 65536 detector pixels) are block-averaged
   inside the backend (`get_lattice_at(..., downsample=…)`), exactly and without building the full array.
-- If torch/HoToPy are missing, an equivalent NumPy path is used (see §4).
+- If torch/HoToPy are missing, an equivalent NumPy path is used (see §4). It computes carpets in chunks
+  of `chunk_samples` (steps × samples per period): 4·10⁶ on the GPU path (~700 MB peak), 2·10⁵ on the
+  NumPy path (~90 MB, no slower), so that the browser tab does not run out of memory.
 
 ## 3. Front-end
 
@@ -194,8 +196,9 @@ Bokeh the plots. Plots are created **once**, and only their data sources are upd
 slider interaction smooth.
 
 The page uses `VanillaTemplate`. `FastListTemplate` was tried first and felt heavy (FAST web components,
-a switch-style theme toggle, a busy indicator). The light/dark toggle is a small sun/moon icon that
-reloads the page with `?theme=…`.
+a switch-style theme toggle, a busy indicator). The theme is **dark only** (it used to have a light/dark
+toggle that reloaded the page; dropped for simplicity, also because the browser version has no server to
+read the choice from).
 
 ### Controls
 
@@ -214,7 +217,7 @@ reloads the page with `?theme=…`.
   At the first presentation, seeing the lattice at one fixed position while the carpet scanned it was
   found distracting. The images below still need one position: it is marked by the dashed line and the
   dot in the carpet and visibility plot.
-- **URL state.** The main inputs are mirrored into the query string, so the theme reload and shared
+- **URL state.** The main inputs are mirrored into the query string, so a reload and shared
   links keep the setup.
 - **Sidebar alignment.** Panel widgets have a 10 px horizontal margin, so a full-width field is
   `2 · HALF + 20` wide to line up with a pair of half-width fields.
@@ -288,11 +291,48 @@ reloads the page with `?theme=…`.
 - The source size defaults to a point source. With a real (lab) source the visibility will drop,
   especially at larger `z_eff`.
 - The stage travel ranges are not yet known. Once they are, they should become the slider limits.
-- **GitHub Pages**: a static site cannot run the Python server. `panel convert app.py --to
-  pyodide-worker` runs the app in the browser via Pyodide, but torch, HoToPy and xraylib are not
-  available there. The backend therefore has a NumPy fallback for propagation and accepts
-  `refractive_index_override = (delta, beta)` instead of xraylib. Since the separable formulation only needs 1D FFTs, NumPy
-  alone is fast enough (a CPU carpet is roughly a second), so a static build looks practical.
+### Browser version (Pyodide)
+
+A static site cannot run the Python server, so the browser version runs the **same `app.py`** in the
+browser with Pyodide (`panel convert --to pyodide-worker`, see `build_web.sh`). Everything happens in a
+web worker, so the page stays responsive while Python computes. Published on GitHub Pages by
+`.github/workflows/pages.yml`. Measured in headless Firefox: first load with an empty cache 17 s,
+default carpets 0.8–1.7 s. A WebGL/WebGPU rewrite was considered: it would only pay off for
+genuinely 2D modulators (§5); everything separable is fast enough with NumPy in WebAssembly (single
+threaded, a native single-thread carpet takes ≤ 1 s).
+
+What differs in the browser (`WEB = sys.platform == "emscripten"` in `app.py`):
+
+- **No torch/HoToPy:** the NumPy propagation path, with the smaller carpet chunks (§2).
+- **No xraylib:** `refractive_index_table.json`, built with xraylib by `make_refractive_index_table.py`:
+  17 common materials, 1–100 keV in 0.5 keV steps, stored as δ/ρ and β/ρ (both are proportional to the
+  density for a fixed composition, checked to 5·10⁻⁷). The material is a dropdown that sets the nominal
+  density, and the energy field **snaps to the grid**, so the wavelength and the refractive index always
+  belong to the same energy. No interpolation: at a 0.5 keV grid an absorption edge is only placed to
+  the nearest grid point, which is predictable, while interpolating across an edge would be wrong. The
+  backend picks xraylib when it is installed (`refractive_index_source = "auto"`), so locally nothing
+  changes; table names such as `PMMA` are accepted by both.
+- **No SciPy:** it was only used for three physical constants, now written out (exact SI values). SciPy
+  would add about 10 MB to the first load.
+- **No threads:** the worker computes directly instead of via `asyncio.to_thread`, and updates the plots
+  directly (there is no server session, so no next-tick callbacks).
+- **Smaller limits:** up to 4096 binned pixels and 16384 samples per period, no device choice.
+- **A note** at the top of the sidebar says that the local version is faster (GPU, larger grids, any
+  material) and links to the README. It can be hidden.
+
+Two pitfalls found while testing in Firefox:
+
+- In Pyodide the script also runs as `__main__`, so `pn.serve(...)` must be skipped there ("Cannot serve
+  application in pyodide context").
+- `panel convert` pre-renders the page outside the browser, and the browser version must produce the
+  **same top-level elements** (template sidebar/main items). An element that exists only in the browser
+  fails with "could not find undefined HTML tag", so the note is always created and only made visible in
+  the browser. For the same reason the build should run without xraylib (as in CI), so that the
+  pre-rendered material field is already the dropdown.
+
+The browser console shows one "reference … isn't known" error at startup. It comes from Panel's
+`VanillaTemplate` in the pyodide-worker build (a minimal app with only the template shows it too) and
+has no visible effect.
 
 ## 5. Future: lattices other than the square mesh
 
@@ -300,6 +340,11 @@ Not implemented. This records the plan for when other lattices come up. Currentl
 inverse (the same stripe along x and y, crossings of thickness `d`) are supported, and §1's fast path depends on
 that. The deciding question is less "square or not" than whether the transmission splits into
 x- and y-parts.
+
+**Status (December 2026):** the tool stays lattice-only for now, and the web version comes first. The next
+likely modulators are coded apertures such as MURA, as a further option next to *Mesh / Inverse*. What is
+needed exactly is not yet known. They turn out to be separable (see "Low-rank masks" below), so they
+fit the 1D path and the web version.
 
 ### Class 1: crossed / line gratings, still separable (cheap, exact)
 
@@ -322,6 +367,46 @@ terms (R = 2 → 4, the current case; constant factors need no propagation). Thi
 **Change needed:** generalise `_cell_factors` from the fixed square-mesh formula to a list of
 `(X_r, Y_r)` pairs with separate periods and samplings in x and y (Fresnel numbers per axis,
 `F_x = (g_x/n_x)² / (λ z_eff)`). Same cost as now.
+
+### Low-rank masks: coded apertures (MURA, URA), still separable
+
+More generally, a mask is separable if its element matrix has **low rank**, whatever it looks like.
+A MURA of prime order p is built from a product of row and column labels (quadratic residues
+`C_i = ±1`): for `i, j ≠ 0`, `A_ij = (1 + C_i C_j)/2`, plus the special row and column 0. Checked numerically:
+
+| mask | rank of the 0/1 element matrix | rank of the complex transmission |
+|---|---|---|
+| MURA, p = 5, 13, 41, 101 | 2 | 3 |
+| same, 2 × 2 mosaic | 2 | 3 |
+| random mask, p × p | p (full) | |
+
+So `t = t_mat + (t_open − t_mat) Σ_r a_r(x) b_r(y)` with two terms. Each `a_r(x)` is piecewise constant
+per element, area-averaged at the edges. The field needs about two 1D propagations per axis, and the
+intensity has about 9 separable terms instead of 4. That is a little more than the mesh and far from 2D.
+
+- Holes smaller than the element pitch (self-supporting designs) keep the rank: replace the element
+  box by the hole profile in each factor.
+- A **mosaicked** MURA is periodic with period `p · pitch`, so it takes the exact periodic path. A
+  **single** aperture in a frame is not periodic but still separable. It needs padded 1D propagations
+  (cheap), so this part of class 3 is within reach.
+- URA (p × q, twin primes), pinhole arrays, and line or crossed gratings are separable too. HURA
+  (hexagonal), random masks, rotated patterns and arbitrary uploads are not: they belong to class 2/3.
+- **Uploads, later:** an SVD of the uploaded element matrix gives its rank. With low rank, use the
+  separable path; with full rank, use 2D. Only full-rank 2D would make a GPU/WebGPU browser
+  implementation worthwhile; everything separable runs fine in Pyodide.
+- **UI:** start parametric rather than with an upload: prime p, element pitch, hole fraction, mosaic or
+  single, material and thickness. This avoids file format, scale and anti-aliasing questions.
+
+Open points for coded apertures, to clarify with the people who use them:
+
+- **Axis:** the period `p · pitch` gives a huge Talbot length (p = 41 with 10 µm elements gives
+  `z_T` ≈ 2.7 km), so `z_eff / z_T` says little. The relevant scale is the element Fresnel number
+  `pitch² / (λ z_eff)`, so the *Move object* axis should be `z_eff` or that number.
+- **Figure of merit:** min/max visibility does not fit. Candidates are the element contrast, the
+  correlation with the ideal mask, and the point-spread function after MURA decoding. This changes
+  what the plots show (see the open decision below).
+- **Geometry:** confirm that the aperture sits in the cone beam like the lattice, so that the same
+  Fresnel scaling applies.
 
 ### Class 2: genuinely 2D cells (moderate cost, exact for periodic lattices)
 
@@ -349,12 +434,14 @@ complex64 or chunking.
 ### Class 3: non-periodic structures (out of scope)
 
 Finite lattices, defects or random masks need a padded full-field propagation. That is a different
-tool.
+tool, unless the mask is separable (a single coded aperture in a frame, see "Low-rank masks"): then
+padded 1D propagations suffice.
 
 ### Proposed structure
 
-- A `Lattice` description: cell periods `(g_x, g_y)` and the transmission either as x/y parts
-  (class 1) or as a 2D map on the cell (class 2), optionally rotated.
+- A `Modulator` description: periods `(g_x, g_y)`, periodic or finite, and the transmission either as a
+  list of x/y factor pairs (class 1, low-rank masks) or as a 2D map (class 2), optionally rotated. The
+  mesh, the inverse mesh and a MURA are then just instances.
 - The simulation chooses the 1D or 2D path automatically. Geometry, carpet, sampling onto the pixel
   grid, the app's sliders and plots stay unchanged. They only need "blurred cell intensity at a
   distance" plus point sampling.

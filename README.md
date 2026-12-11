@@ -9,25 +9,54 @@ source (0) ──── lattice (z_lat) ──── object (z_obj) ────
 ```
 
 - `carpet.py`: backend, the `TwoDistanceCarpet` class (HoToPy propagation, xraylib refractive index)
-- `app.py`: interactive web front-end (Panel / Bokeh)
+- `app.py`: interactive front-end (Panel / Bokeh), runs locally and in the browser
+- `refractive_index_table.json`: tabulated refractive indices of common materials for the browser
+  version, built by `make_refractive_index_table.py` (needs xraylib)
+- `build_web.sh`: builds the browser version; `.github/workflows/pages.yml` publishes it on GitHub Pages
 - `carpet.ipynb`: notebook for exploration
 - `design_notes.md`: the reasoning behind the model and the UI
 
-## Requirements
+## Two ways to run it
 
-Python 3 (developed on 3.14) with `numpy`, `scipy`, `torch`, `hotopy`, `xraylib` and, for the front-end, `panel`.
-A CUDA GPU is used automatically if available; the CPU works too, just slower.
+| | browser version | local |
+|---|---|---|
+| start | open the page, nothing to install | Python environment, see below |
+| speed | CPU only: about 1–2 s per carpet at the default settings | GPU (CUDA) if available: carpets in a fraction of a second |
+| limits | up to 4096 binned pixels, 16384 samples per period | up to 8192 binned pixels, 32768 samples per period |
+| materials | 17 tabulated materials, energy in 0.5 keV steps (1–100 keV) | any compound and energy (xraylib) |
+| first load | about 15–20 s (Python runtime and packages), cached afterwards | instant |
+
+Everything in the browser version runs on your own machine; nothing is uploaded.
+
+### Browser version
+
+The page is published from this repository on GitHub Pages:
+<https://cvc97.github.io/Two-Distance-Talbot-Carpet/>. It runs the same `app.py` with
+[Pyodide](https://pyodide.org) (Python compiled to WebAssembly).
+
+To build it yourself:
+
+```bash
+./build_web.sh                                  # writes site/
+python -m http.server -d site 8000              # then open http://localhost:8000
+```
+
+On GitHub, every push to `master` rebuilds and publishes the page (one-time setup: *Settings → Pages →
+Source: GitHub Actions*). After adding materials or energies, rerun `make_refractive_index_table.py`.
+
+### Run locally
+
+Python 3 (developed on 3.14) with `numpy`, `torch`, `hotopy`, `xraylib` and, for the front-end, `panel`.
+A CUDA GPU is used automatically if available; the CPU works too, just slower. Without xraylib, the
+tabulated materials are used, as in the browser.
 
 ```bash
 uv pip install --python .venv_xray/bin/python panel   # the only extra package the front-end needs
-```
-
-## Run the front-end
-
-```bash
 cd carpet
 panel serve app.py --show          # or: python app.py
 ```
+
+## Using the front-end
 
 - **Lattice ◂ ▸ Object**: one slider with two handles on a log scale from the source to the detector.
   The fields below it take exact values in mm. Set the detector distance in its own field.
@@ -46,9 +75,9 @@ panel serve app.py --show          # or: python app.py
   and, when they fall into the carpet interval, in the carpet and visibility plot.
 - **Lattice & beam**, **Detector & numerics**: hardware and numerical parameters. **Mesh / Inverse**
   chooses the lattice type: a mesh of material stripes with square holes, or stripes cut out of a plate,
-  leaving material squares.
-- The sun/moon icon switches between light and dark mode. The inputs are stored in the URL, so a reload
-  or a shared link restores the setup.
+  leaving material squares. In the browser, the material is chosen from the table (which sets its
+  nominal density, still editable) and the energy snaps to the nearest 0.5 keV.
+- The inputs are stored in the URL, so a reload or a shared link restores the setup.
 
 ## Use the backend directly
 
@@ -64,5 +93,6 @@ zlats, x, carpet, vis = c.get_carpet([0.004, 0.029], "object", nx = 2048)      #
 zobjs, u, carpet, vis = c.get_object_carpet([0.010, 0.300], nx = 2048)          # object scanned (spacing = "z_eff" or "z")
 ```
 
-`inverse = True` selects the inverse lattice. All lengths are in metres and the energy is in keV. `c.geometry(plane)` returns magnification, effective
+`inverse = True` selects the inverse lattice. `refractive_index_source = "table"` uses the tabulated
+materials instead of xraylib (the default `"auto"` takes xraylib if it is installed). All lengths are in metres and the energy is in keV. `c.geometry(plane)` returns magnification, effective
 distance, Fresnel number, fringe period and related quantities.

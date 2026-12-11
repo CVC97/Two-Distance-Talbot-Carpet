@@ -20,10 +20,11 @@ _cell_factors). The resulting intensity is then sampled onto the pixel grid of
 the requested plane.
 """
 
+import json
 import logging
+from pathlib import Path
 
 import numpy as np
-from scipy import constants
 
 try:
 	import torch
@@ -36,11 +37,35 @@ except ImportError:			# e.g. in a browser (Pyodide) build: numpy fallback below
 
 try:
 	from xraylib import Refractive_Index
-except ImportError:
+	HAVE_XRAYLIB = True
+except ImportError:			# e.g. in the browser: tabulated common materials instead
 	Refractive_Index = None
+	HAVE_XRAYLIB = False
 
 
 FWHM_TO_SIGMA = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+# exact SI values (as in scipy.constants; not imported, to keep the browser build small)
+PLANCK, SPEED_OF_LIGHT, ELECTRON_VOLT = 6.62607015e-34, 299792458.0, 1.602176634e-19
+
+RI_TABLE_PATH = Path(__file__).with_name("refractive_index_table.json")
+_ri_table = None
+
+
+def refractive_index_table():
+	"""
+	Tabulated delta / rho and beta / rho of common materials (from xraylib, see
+	make_refractive_index_table.py): energies 1 ... 100 keV in 0.5 keV steps.
+	"""
+	global _ri_table
+	if _ri_table is None:
+		_ri_table = json.loads(RI_TABLE_PATH.read_text())
+	return _ri_table
+
+
+def table_energy(energy):
+	"""The grid energy of the table closest to `energy` [keV] (the table is not interpolated)."""
+	E = refractive_index_table()["energies_keV"]
+	return min(E, key = lambda e: abs(e - energy))
 
 
 if HAVE_HOTOPY:
@@ -90,6 +115,7 @@ class TwoDistanceCarpet:
 		self.material = material
 		self.density = density							# [g/cm^3]
 		self.refractive_index_override = None			# (delta, beta) instead of xraylib
+		self.refractive_index_source = "auto"			# "xraylib", "table" or "auto" (xraylib if installed)
 
 		# numerics / resolution
 		self.pixel_blur_at_object = True				# object plane resolved by back-projected pixel
@@ -97,6 +123,8 @@ class TwoDistanceCarpet:
 		self.n_cell_min = 2048							# floor: visibility error <~ 0.002 (see design_notes)
 		self.n_cell_max = 16384							# cheap: only 1D propagations (separable mesh)
 		self.oversampling = 2							# samples per resolution element ("auto")
+		# carpet steps x samples per chunk: 4e6 ~ 700 MB peak (fine on a GPU), 2e5 ~ 90 MB (NumPy / browser)
+		self.chunk_samples = 4e6 if HAVE_HOTOPY else 2e5
 		self.zstep_carpet = 1e-4						# default carpet step [m]
 		if device is None:
 			device = "cuda" if HAVE_HOTOPY and torch.cuda.is_available() else "cpu"
@@ -108,7 +136,7 @@ class TwoDistanceCarpet:
 	# ------------------------------------------------------------------ derived quantities
 	@property
 	def lam(self):
-		return constants.h * constants.c / (self.eph * 1000 * constants.electron_volt)
+		return PLANCK * SPEED_OF_LIGHT / (self.eph * 1000 * ELECTRON_VOLT)
 
 	@property
 	def k(self):
@@ -132,13 +160,33 @@ class TwoDistanceCarpet:
 	def _refractive_index(self):
 		if self.refractive_index_override is not None:
 			return self.refractive_index_override
-		key = (self.material, self.density, self.eph)
+		source = self.refractive_index_source
+		if source == "auto":
+			source = "xraylib" if HAVE_XRAYLIB else "table"
+		key = (source, self.material, self.density, self.eph)
 		if self._n_cache is None or self._n_cache[0] != key:
-			if Refractive_Index is None:
-				raise RuntimeError("xraylib not available: set refractive_index_override = (delta, beta)")
-			nc = Refractive_Index(self.material, self.eph, self.density)
-			self._n_cache = (key, (1 - nc.real, nc.imag))
+			materials = refractive_index_table()["materials"]
+			if source == "xraylib":
+				if not HAVE_XRAYLIB:
+					raise RuntimeError("xraylib not available: use the table or refractive_index_override = (delta, beta)")
+				# table names (e.g. PMMA) are accepted as well
+				formula = materials[self.material]["formula"] if self.material in materials else self.material
+				nc = Refractive_Index(formula, self.eph, self.density)
+				n = (1 - nc.real, nc.imag)
+			else:
+				n = self._tabulated_index(materials)
+			self._n_cache = (key, n)
 		return self._n_cache[1]
+
+	def _tabulated_index(self, materials):
+		"""delta, beta from the table: closest grid energy, scaled to the density."""
+		m = materials.get(self.material)
+		if m is None:										# a formula given instead of a name (e.g. C5H8O2)
+			m = next((v for v in materials.values() if v["formula"] == self.material), None)
+		if m is None:
+			raise ValueError(f"material {self.material!r} is not tabulated; available: {', '.join(materials)}")
+		i = refractive_index_table()["energies_keV"].index(table_energy(self.eph))
+		return self.density * m["delta_per_rho"][i], self.density * m["beta_per_rho"][i]
 
 	@property
 	def delta(self):
@@ -507,7 +555,7 @@ class TwoDistanceCarpet:
 		i_px = np.arange(nx) - nx // 2
 		carpet = np.full((len(zlats), nx), np.nan)
 		visibility = np.full(len(zlats), np.nan)
-		chunk = max(1, int(4e6 // n))							# ~ a few hundred MB per chunk
+		chunk = max(1, int(self.chunk_samples // n))
 		for s in range(0, len(zlats), chunk):
 			zl, z = zlats[s:s + chunk], zs[s:s + chunk]
 			L, R, _ = self._cell_factors(plane, zl, n, z)
